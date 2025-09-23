@@ -1,11 +1,16 @@
-is_hot = True
+IS_HOT = True
 is_cold = False
-if is_cold or is_hot:
+if is_cold or IS_HOT:
     print("It's cold outside.")
-elif is_hot:
+elif IS_HOT:
     print("It's hot outside.")
 
-num = input("Enter a number: ")
-while(int(num) <= 5):
+num = int(input("Enter a number: "))
+while(num <= 5):
     print(num)
-    int(num) + 1 
+    num = num + 1
+
+numbers = [5, 2, 5, 6, 2]
+
+for n in numbers:
+    print(n * "x")

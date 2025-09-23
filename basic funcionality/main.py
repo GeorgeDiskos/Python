@@ -6,6 +6,18 @@ class Book:
         self.isbn = isbn
         self.category = category
 
+    def pretty_print(self, status=None):
+        print("=" * 60)
+        print(f"Τίτλος      : {self.title}")
+        print(f"Συγγραφέας  : {self.author}")
+        print(f"Έτος        : {self.year}")
+        print(f"ISBN        : {self.isbn}")
+        print(f"Κατηγορία   : {self.category}")
+        if status is not None:
+            print(f"Κατάσταση   : {status}")
+        print("=" * 60)
+        print()  # Κενή γραμμή πριν το επόμενο βιβλίο
+
     def __str__(self):
         return f"Τίτλος: {self.title}, Συγγραφέας: {self.author}, Έτος: {self.year}, ISBN: {self.isbn}, Κατηγορία: {self.category}"
 
@@ -17,7 +29,7 @@ class Library:
 
     def add_book(self, book):
         self.books.append(book)
-        self.is_available.append(True)
+        self.is_available.append(True)  # Κάθε νέο βιβλίο είναι διαθέσιμο
 
     def delete_book(self, isbn):
         for i, book in enumerate(self.books):
@@ -32,14 +44,16 @@ class Library:
         for i, book in enumerate(self.books):
             if str(book.isbn) == str(isbn):
                 print("Τρέχοντα στοιχεία βιβλίου:")
-                print(book)
+                status = "Ελεύθερο" if self.is_available[i] else "Δανεισμένο"
+                book.pretty_print(status)
                 print("Τι θέλεις να επεξεργαστείς;")
                 print("1. Τίτλος")
                 print("2. Συγγραφέας")
                 print("3. Έτος")
                 print("4. ISBN")
                 print("5. Κατηγορία")
-                choice = input("Επιλογή (1-5): ")
+                print("6. Διαθεσιμότητα")
+                choice = input("Επιλογή (1-6): ")
                 if choice == "1":
                     book.title = input("Νέος τίτλος: ")
                 elif choice == "2":
@@ -51,6 +65,14 @@ class Library:
                     book.isbn = new_isbn
                 elif choice == "5":
                     book.category = input("Νέα κατηγορία: ")
+                elif choice == "6":
+                    avail = input("Διαθεσιμότητα (1=Ελεύθερο, 0=Δανεισμένο): ")
+                    if avail == "1":
+                        self.is_available[i] = True
+                    elif avail == "0":
+                        self.is_available[i] = False
+                    else:
+                        print("Μη έγκυρη επιλογή διαθεσιμότητας.")
                 else:
                     print("Μη έγκυρη επιλογή.")
                 print("Η επεξεργασία ολοκληρώθηκε.")
@@ -58,15 +80,32 @@ class Library:
         print("Δεν βρέθηκε βιβλίο με αυτό το ISBN.")
 
     def print_books(self):
+        if not self.books:
+            print("Δεν υπάρχουν βιβλία στη βιβλιοθήκη.")
+            return
         for i, book in enumerate(self.books):
             status = "Ελεύθερο" if self.is_available[i] else "Δανεισμένο"
-            print(f"{i+1}. {book} - Κατάσταση: {status}")
+            print(f"Βιβλίο #{i+1}")
+            book.pretty_print(status)
 
     def find_book_by_isbn(self, isbn):
         for i, book in enumerate(self.books):
             if str(book.isbn) == str(isbn):
                 status = "Ελεύθερο" if self.is_available[i] else "Δανεισμένο"
-                print(f"{book}\nΚατάσταση: {status}")
+                book.pretty_print(status)
+                # Νέο μενού επιλογών μετά την εμφάνιση των στοιχείων
+                while True:
+                    print("\nΤι θέλεις να κάνεις;")
+                    print("1. Επεξεργασία βιβλίου")
+                    print("2. Επιστροφή στο αρχικό μενού")
+                    sub_choice = input("Επιλογή: ")
+                    if sub_choice == "1":
+                        self.edit_book(isbn)
+                        break
+                    elif sub_choice == "2":
+                        break
+                    else:
+                        print("Μη έγκυρη επιλογή.")
                 return
         print("Δεν βρέθηκε βιβλίο με αυτό το ISBN.")
 
@@ -83,9 +122,6 @@ library.add_book(Book("Το Όνομα του Ρόδου", "Ουμπέρτο Έ�
 library.add_book(Book("Ο Άρχοντας των Δαχτυλιδιών", "Τζ. Ρ. Ρ. Τόλκιν", 1954, 8, "Φαντασίας"))
 library.add_book(Book("Ο Δον Κιχώτης", "Μιγκέλ ντε Θερβάντες", 1605, 9, "Κλασικό"))
 library.add_book(Book("Η Μεταμόρφωση", "Φραντς Κάφκα", 1915, 10, "Λογοτεχνία"))
-
-isbn_input = input("Δώσε ISBN βιβλίου (1-10): ")
-library.find_book_by_isbn(isbn_input)
 
 def menu():
     while True:
@@ -105,7 +141,7 @@ def menu():
             isbn = input("ISBN: ")
             category = input("Κατηγορία: ")
             library.add_book(Book(title, author, year, isbn, category))
-            print("Το βιβλίο προστέθηκε.")
+            print("Το βιβλίο προστέθηκε και είναι διαθέσιμο για ενοικίαση.")
         elif choice == "2":
             isbn = input("Δώσε ISBN βιβλίου για διαγραφή: ")
             library.delete_book(isbn)
@@ -123,4 +159,5 @@ def menu():
         else:
             print("Μη έγκυρη επιλογή.")
 
-menu()
+if __name__ == "__main__":
+    menu()

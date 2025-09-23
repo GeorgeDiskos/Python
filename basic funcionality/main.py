@@ -1,4 +1,6 @@
-course = 'Python Programming'
-print(course[4:5])
-print(course.upper())
-print("python" in course)
+is_hot = True
+
+if is_cold:
+    print("It's cold outside.")
+elif is_hot:
+    print("It's hot outside.")

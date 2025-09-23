@@ -1,4 +1,4 @@
-name = "john smith"
-age = 30
-is_patient = True
-print(f"Patient name: {name}, age: {age}, is patient: {is_patient}")
+course = 'Python Programming'
+print(course[4:5])
+print(course.upper())
+print("python" in course)

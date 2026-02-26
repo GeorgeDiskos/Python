@@ -32,12 +32,50 @@ else:
     print("num 2 is different to x")
 
 
-    #σπιτι να διαβαζω κΙ Ν προστηθεντε 2 αριθμοι ακεραιοι
-    #μια if οπου θα γινεται ελεγχος αν το αποτελεσμα ειναι πανω απο 5 και να εμφανιζεται καταλληλο μηνυμα
+#loops
 
-num1 = int(input("give the first number: "))
-num2 = int(input("Give the second number: "))
-result = int(num1 + num2)
+#for loop
+for i in range(2,7): #step is smaller by 1 by the second number here prints from 2 to 6
+    print(i)
 
-print("The addition is num1 + num2 = ",num1 + num2)
+print("___________________________________")
+#while loop
+count = 5
 
+while count > -10:
+    print(count)
+    count -= 1 #count is -10 in the end of while but prints until is -9 count > -10 not >= -10
+
+print("--------------------------------------------------")
+
+while count < 10:
+    print(count)
+    count += 1 #count is 10 but while prins until 9 count < 10 not <=
+
+#for in lists
+
+names = ["george", "maria", "dimitris", "helen"]
+
+for name in names:
+    print(name)
+
+#append adds an element in the end of the list
+
+grades = [5 ,4 ,6]
+grades.append(10)
+
+print(grades)
+
+#insert adds and element in a specific place with an index
+
+grades2 = [1, 1, 2]
+grades2.insert(1,2)
+print(grades2)
+
+#extend adds all elements of another list in the end of the first list
+
+list1 = [1, 2, 3]
+list2 = [4, 5, 6]
+
+list1.extend(list2)
+print(list1)

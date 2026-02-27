@@ -79,3 +79,21 @@ list2 = [4, 5, 6]
 
 list1.extend(list2)
 print(list1)
+
+#remove from lists
+
+#remove(value)
+
+list1.remove(1) #removes the firt of this value that will be found
+
+#pop(index)
+
+deleted_element = list1.pop(0)# remove the value from the list and stores it in the vriable
+
+#del list[index]
+
+del list2[0]#deletes the value of the selected index
+
+#Shorting
+#Shorting lists with simple variables
+#

@@ -94,6 +94,37 @@ deleted_element = list1.pop(0)# remove the value from the list and stores it in 
 
 del list2[0]#deletes the value of the selected index
 
-#Shorting
-#Shorting lists with simple variables
-#
+#Sorting
+#Sorting lists with simple variables
+#list1.sort()
+newlist = [5, 6, 1, 9, 3 ,3, 0, 201]
+
+newlist.sort()
+print("newlist: ", newlist)
+
+#sorting lists with objects in a single value
+
+class Student:
+    def __init__(self,name,grade):
+        self.name = name
+        self.grade = grade
+    
+    def print_info(self):
+        print(f"the name is {self.name} and their grade is {self.grade}")
+        
+    
+
+first_class = []
+
+s1 = Student("george",10)
+s2 = Student("maria",5)
+s3 = Student("eric",7)
+
+first_class.append(s1)
+first_class.insert(1,s2)
+first_class.insert(2,s3)
+
+sorted_li = sorted(first_class, key=lambda s: s.grade, reverse=True)
+
+for student in sorted_li:
+    student.print_info()

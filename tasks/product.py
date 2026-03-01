@@ -17,3 +17,5 @@ sorted_Stock.insert(0,Product("gift", 0))
 
 for product in sorted_Stock:
     product.print_info()
+
+    

@@ -22,3 +22,6 @@ print(f"sorted the same list: {numbers}")
 
 newlist = sorted(numbers, reverse=True)
 print(f"sorted new list: {newlist}")
+
+numbers.insert(1,33)
+print(numbers)

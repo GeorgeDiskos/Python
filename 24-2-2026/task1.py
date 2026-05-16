@@ -56,8 +56,8 @@ while count < 10:
 
 names = ["george", "maria", "dimitris", "helen"]
 
-for name in names:
-    print(name)
+for onoma in names:
+    print(onoma)
 
 #append adds an element in the end of the list
 

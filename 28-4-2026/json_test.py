@@ -11,3 +11,14 @@ with open("filej1.json","w") as file:
 
 with open("filej1.json","r") as file:
     content = json.load(file)
+
+print(content["acer_model1"]["cpu"])
+
+users = {
+    "maria": "user",
+    "george": "user",
+    "dimitris": "owner"
+}
+
+with open("file2.json","w") as file:
+    json.dump(users,file)

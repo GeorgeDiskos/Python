@@ -19,5 +19,5 @@ password = input("Give password: ")
 
 singincheck.checkinput(username,password)
 
-if True:
+
     

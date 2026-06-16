@@ -1,0 +1,10 @@
+{
+    "name": "Asus ROG",
+    "price": 1200.0,
+    "category": "Laptop",
+    "cpu": "Intel i7",
+    "ram": 16,
+    "storage": "512GB SSD",
+    "keyboard_backlit": true,
+    "gpu": "RTX 4060"
+}

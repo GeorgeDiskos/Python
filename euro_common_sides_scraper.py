@@ -1,10 +1,10 @@
 """
-Κατεβάζει τις εικόνες της κοινής (ευρωπαϊκής) όψης των κερμάτων του ευρώ, δηλαδή την πλευρά με τον
-αριθμό της αξίας, για όλες τις αξίες από 2 € μέχρι και 1 λεπτό, από τη σελίδα της ΕΚΤ:
-https://www.ecb.europa.eu/euro/coins/common/html/index.en.html
+Κατεβάζει όλα τα σχέδια της εθνικής όψης των κερμάτων των 50 λεπτών, από όλες τις χώρες,
+από τη σελίδα της ΕΚΤ:
+https://www.ecb.europa.eu/euro/coins/50cents/html/index.en.html
 
-Για τα 10 λεπτά έως 2 € υπάρχουν δύο σχέδια: το αρχικό ("old", 1999-2006) και το νέο ("new", από το 2007,
-με τον χάρτη ολόκληρης της Ευρώπης). Κατεβαίνουν και τα δύο.
+Χώρες με περισσότερες από μία σειρές κερμάτων (π.χ. Βέλγιο, Ισπανία, Μονακό, Βατικανό)
+κατεβαίνουν με όλα τους τα σχέδια.
 
 Εγκατάσταση:
     pip install requests beautifulsoup4
@@ -23,24 +23,21 @@ from urllib.parse import urljoin, urlparse, unquote
 import requests
 from bs4 import BeautifulSoup
 
-DEFAULT_URL = "https://www.ecb.europa.eu/euro/coins/common/html/index.en.html"
+DEFAULT_URL = "https://www.ecb.europa.eu/euro/coins/50cents/html/index.en.html"
 OUTPUT_DIR = "euro_coins_images"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) euro-coins-scraper/1.0"}
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 
-# Αξίες από τη μεγαλύτερη στη μικρότερη, σε λεπτά
-DENOMINATIONS = {
-    200: "2euro", 100: "1euro", 50: "50cent", 20: "20cent",
-    10: "10cent", 5: "5cent", 2: "2cent", 1: "1cent",
-}
+# Κρατάμε ΜΟΝΟ αρχεία που στο όνομά τους λένε "50cent" / "50cents" / "50_cent" / "50-cent"
+DENOMINATION_RE = re.compile(r"(?<!\d)50[_-]?cents?", re.IGNORECASE)
+DENOMINATION_LABEL = "50cent"
 
-# π.χ. "common_2euro_800", "newcommon_50cent_800", "1-euro", "20_cents"
-VALUE_WITH_UNIT_RE = re.compile(r"(?<!\d)(1|2|5|10|20|50)[_\- ]?(euro|eur|cents?|ct)(?![a-z])", re.IGNORECASE)
-# π.χ. "10common", "new10common" (αριθμός χωρίς μονάδα, κολλητά στη λέξη "common")
-VALUE_NEXT_TO_COMMON_RE = re.compile(r"(?<!\d)(1|2|5|10|20|50)[_\-]?common|common[_\-]?(1|2|5|10|20|50)(?!\d)", re.IGNORECASE)
-NEW_DESIGN_RE = re.compile(r"new", re.IGNORECASE)
+# Φάκελοι/λέξεις που ΔΕΝ είναι εθνικές όψεις (κοινή όψη, σημαίες, εικονίδια, φόντο κ.λπ.)
+EXCLUDE_PATTERNS = re.compile(r"(common|flag|icon|logo|favicon|coin_bg)", re.IGNORECASE)
 
 DELAY_SECONDS = 0.2  # μικρή παύση ανάμεσα στα αιτήματα, για να μη φορτώνουμε τον server
+MAX_ATTEMPTS = 4     # προσπάθειες ανά εικόνα (ο server της ΕΚΤ κόβει πού και πού τη σύνδεση)
+RETRY_WAIT_SECONDS = 2  # αναμονή πριν από κάθε νέα προσπάθεια (διπλασιάζεται κάθε φορά)
 
 
 def fetch_page(session, url):
@@ -49,24 +46,14 @@ def fetch_page(session, url):
     return response.text
 
 
-def parse_denomination(filename):
-    """Επιστρέφει την αξία σε λεπτά (π.χ. 200 για 2 €) ή None αν το αρχείο δεν είναι κοινή όψη κέρματος."""
-    stem = os.path.splitext(filename)[0]
-    if "common" not in stem.lower():
-        return None
-
-    match = VALUE_WITH_UNIT_RE.search(stem)
-    if match:
-        value = int(match.group(1))
-        return value * 100 if match.group(2).lower().startswith("eur") else value
-
-    match = VALUE_NEXT_TO_COMMON_RE.search(stem)
-    if match:
-        value = int(match.group(1) or match.group(2))
-        # χωρίς μονάδα: 10/20/50 είναι σίγουρα λεπτά, το 1/2/5 είναι αμφίσημο, οπότε το αφήνουμε
-        if value >= 10:
-            return value
-    return None
+def is_coin_image(url):
+    path = urlparse(url).path
+    filename = os.path.basename(path)
+    return (
+        path.lower().endswith(IMAGE_EXTENSIONS)
+        and DENOMINATION_RE.search(filename) is not None
+        and not EXCLUDE_PATTERNS.search(filename)
+    )
 
 
 def best_image_url(img):
@@ -80,11 +67,17 @@ def best_image_url(img):
     return img.get("data-src") or img.get("src")
 
 
+def find_coin_title(img):
+    """Ο τίτλος του κέρματος: το <h3> του ίδιου 'box' (στην ΕΚΤ είναι το όνομα της χώρας)."""
+    box = img.find_parent("div", class_="box")
+    heading = box.find(["h2", "h3", "h4"]) if box else None
+    if heading:
+        return heading.get_text(strip=True)
+    return img.get("alt", "").strip()
+
+
 def find_coin_images(html, base_url):
-    """
-    Επιστρέφει λίστα από (URL, αξία σε λεπτά, νέο σχέδιο;), χωρίς διπλότυπα,
-    ταξινομημένη από τα 2 € προς το 1 λεπτό (το παλιό σχέδιο πριν από το νέο).
-    """
+    """Επιστρέφει λίστα από (URL εικόνας, τίτλος κέρματος), χωρίς διπλότυπα, με τη σειρά της σελίδας."""
     soup = BeautifulSoup(html, "html.parser")
     found = {}
     for img in soup.find_all("img"):
@@ -92,26 +85,29 @@ def find_coin_images(html, base_url):
         if not src:
             continue
         absolute = urljoin(base_url, src.strip())
-        filename = unquote(os.path.basename(urlparse(absolute).path))
-        if not filename.lower().endswith(IMAGE_EXTENSIONS) or absolute in found:
-            continue
-        value = parse_denomination(filename)
-        if value is not None:
-            found[absolute] = (value, bool(NEW_DESIGN_RE.search(filename)))
-
-    coins = [(url, value, is_new) for url, (value, is_new) in found.items()]
-    coins.sort(key=lambda coin: (-coin[1], coin[2]))
-    return coins
+        if is_coin_image(absolute) and absolute not in found:
+            found[absolute] = find_coin_title(img)
+    return list(found.items())
 
 
-def make_filename(url, value, is_new, has_two_designs, used_names):
-    """Καθαρό, μοναδικό όνομα, π.χ. 2euro_common_new.jpg, 10cent_common_old.jpg, 1cent_common.jpg."""
-    ext = os.path.splitext(urlparse(url).path)[1].lower()
-    ext = ext if ext in IMAGE_EXTENSIONS else ".jpg"
+def make_filename(url, title, used_names):
+    """
+    Καθαρό, μοναδικό όνομα αρχείου από τον τίτλο + τη σειρά/έτος του URL, π.χ.
+    Belgium_50cent_2008.jpg -> Belgium_50cent_2008.jpg, Vatican_50cent_SedeVacante.jpg -> Vatican_City_50cent_SedeVacante.jpg
+    """
+    stem, ext = os.path.splitext(unquote(os.path.basename(urlparse(url).path)))
+    ext = ext.lower() if ext.lower() in IMAGE_EXTENSIONS else ".jpg"
 
-    stem = f"{DENOMINATIONS[value]}_common"
-    if has_two_designs:
-        stem += "_new" if is_new else "_old"
+    if title:
+        # ό,τι μένει από το όνομα του URL εκτός από τη χώρα και την αξία (π.χ. έτος ή "SedeVacante")
+        title_words = {w.lower() for w in re.findall(r"\w+", title)}
+        extras = [
+            part for part in re.split(r"[_\-\s]+", DENOMINATION_RE.sub(" ", stem))
+            if part and part.lower() not in title_words and part.lower() != title.replace(" ", "").lower()
+        ]
+        stem = "_".join([title, DENOMINATION_LABEL, *extras])
+
+    stem = re.sub(r"[^\w\-]+", "_", stem).strip("_") or "coin"
 
     filename = f"{stem}{ext}"
     counter = 2
@@ -122,18 +118,56 @@ def make_filename(url, value, is_new, has_two_designs, used_names):
     return filename
 
 
-def download_image(session, url, path):
-    response = session.get(url, timeout=30, stream=True)
-    response.raise_for_status()
-    content_type = response.headers.get("Content-Type", "")
-    if not content_type.startswith("image/"):
-        raise ValueError(f"δεν είναι εικόνα (Content-Type: {content_type or 'άγνωστο'})")
+class IncompleteDownload(Exception):
+    pass
 
+
+def download_image(session, url, path):
+    """Κατεβάζει μία εικόνα σε προσωρινό αρχείο .part και τη μετονομάζει μόνο αν κατέβηκε ολόκληρη."""
     tmp_path = path + ".part"
-    with open(tmp_path, "wb") as f:
-        for chunk in response.iter_content(chunk_size=8192):
-            f.write(chunk)
-    os.replace(tmp_path, path)
+    try:
+        with session.get(url, timeout=30, stream=True) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "")
+            if not content_type.startswith("image/"):
+                raise ValueError(f"δεν είναι εικόνα (Content-Type: {content_type or 'άγνωστο'})")
+
+            written = 0
+            with open(tmp_path, "wb") as f:
+                for chunk in response.iter_content(chunk_size=8192):
+                    f.write(chunk)
+                    written += len(chunk)
+
+            expected = response.headers.get("Content-Length")
+            if expected and expected.isdigit() and written != int(expected):
+                raise IncompleteDownload(f"κατέβηκαν {written} από {expected} bytes")
+
+        os.replace(tmp_path, path)
+    finally:
+        # δεν αφήνουμε μισοτελειωμένα αρχεία .part στον φάκελο
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def is_retryable(error):
+    """Αξίζει νέα προσπάθεια για κομμένες συνδέσεις/timeouts/5xx, όχι για 404 ή μη-εικόνες."""
+    if isinstance(error, requests.HTTPError):
+        return error.response is not None and error.response.status_code >= 500
+    return isinstance(error, (requests.RequestException, IncompleteDownload))
+
+
+def download_with_retries(session, url, path):
+    wait = RETRY_WAIT_SECONDS
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            download_image(session, url, path)
+            return
+        except Exception as e:
+            if attempt == MAX_ATTEMPTS or not is_retryable(e):
+                raise
+            print(f"    [RETRY {attempt}/{MAX_ATTEMPTS - 1}] {e} - νέα προσπάθεια σε {wait} δευτ.")
+            time.sleep(wait)
+            wait *= 2
 
 
 def main():
@@ -152,26 +186,25 @@ def main():
 
     coins = find_coin_images(html, page_url)
     total = len(coins)
-    print(f"Βρέθηκαν {total} εικόνες κοινής όψης.\n")
+    countries = len({title for _, title in coins})
+    print(f"Βρέθηκαν {total} σχέδια κερμάτων 50 λεπτών από {countries} χώρες.\n")
     if not total:
-        print("Δεν βρέθηκαν εικόνες. Ίσως η σελίδα έχει άλλη δομή ή φορτώνει το περιεχόμενο με "
-              "JavaScript (τότε χρειάζεται Playwright/Selenium).")
+        print("Δεν βρέθηκαν εικόνες 50 λεπτών. Ίσως η σελίδα έχει άλλη δομή ή φορτώνει το "
+              "περιεχόμενο με JavaScript (τότε χρειάζεται Playwright/Selenium).")
         return
 
-    missing = [DENOMINATIONS[v] for v in DENOMINATIONS if v not in {value for _, value, _ in coins}]
-    if missing:
-        print(f"[WARNING] Δεν βρέθηκαν εικόνες για: {', '.join(missing)}\n")
-
-    # αξίες με παλιό ΚΑΙ νέο σχέδιο, για να μπει "_old"/"_new" στο όνομα
-    designs = {}
-    for _, value, is_new in coins:
-        designs.setdefault(value, set()).add(is_new)
+    # μισοτελειωμένα αρχεία από προηγούμενη εκτέλεση που διακόπηκε
+    for leftover in os.listdir(OUTPUT_DIR):
+        if leftover.endswith(".part"):
+            os.remove(os.path.join(OUTPUT_DIR, leftover))
+            print(f"Διαγράφηκε το μισοτελειωμένο αρχείο {leftover}")
 
     used_names = set()
-    downloaded = skipped = failed = 0
+    downloaded = skipped = 0
+    failed_files = []
 
-    for index, (url, value, is_new) in enumerate(coins, start=1):
-        filename = make_filename(url, value, is_new, len(designs[value]) > 1, used_names)
+    for index, (url, title) in enumerate(coins, start=1):
+        filename = make_filename(url, title, used_names)
         path = os.path.join(OUTPUT_DIR, filename)
 
         if os.path.exists(path) and os.path.getsize(path) > 0:
@@ -181,14 +214,17 @@ def main():
 
         print(f"[{index}/{total}] Downloading {filename}...")
         try:
-            download_image(session, url, path)
+            download_with_retries(session, url, path)
             downloaded += 1
-        except (requests.RequestException, ValueError, OSError) as e:
+        except (requests.RequestException, IncompleteDownload, ValueError, OSError) as e:
             print(f"    [ERROR] {url}: {e}")
-            failed += 1
+            failed_files.append(filename)
         time.sleep(DELAY_SECONDS)
 
-    print(f"\nΤέλος! Κατέβηκαν: {downloaded}, παραλείφθηκαν: {skipped}, αποτυχίες: {failed}")
+    print(f"\nΤέλος! Κατέβηκαν: {downloaded}, παραλείφθηκαν: {skipped}, αποτυχίες: {len(failed_files)}")
+    if failed_files:
+        print(f"Δεν κατέβηκαν: {', '.join(failed_files)}")
+        print("Τρέξε ξανά το script για να κατεβούν μόνο αυτά που λείπουν.")
     print(f"Οι εικόνες βρίσκονται στον φάκελο: {os.path.abspath(OUTPUT_DIR)}")
 
 

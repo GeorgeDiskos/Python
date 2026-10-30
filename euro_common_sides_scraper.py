@@ -1,7 +1,10 @@
 """
-Κατεβάζει όλα τα σχέδια της εθνικής όψης των κερμάτων των 50 λεπτών, από όλες τις χώρες,
-από τη σελίδα της ΕΚΤ:
-https://www.ecb.europa.eu/euro/coins/50cents/html/index.en.html
+Κατεβάζει όλα τα σχέδια της εθνικής όψης των κερμάτων των 5, 2 και 1 λεπτού, από όλες τις χώρες,
+από τις σελίδες της ΕΚΤ, π.χ.:
+https://www.ecb.europa.eu/euro/coins/5cents/html/index.en.html
+
+Κάθε αξία αποθηκεύεται σε δικό της φάκελο:
+    euro_coins_images/5cent/   euro_coins_images/2cent/   euro_coins_images/1cent/
 
 Χώρες με περισσότερες από μία σειρές κερμάτων (π.χ. Βέλγιο, Ισπανία, Μονακό, Βατικανό)
 κατεβαίνουν με όλα τους τα σχέδια.
@@ -10,8 +13,8 @@ https://www.ecb.europa.eu/euro/coins/50cents/html/index.en.html
     pip install requests beautifulsoup4
 
 Χρήση:
-    python euro_common_sides_scraper.py                 # προεπιλεγμένη σελίδα
-    python euro_common_sides_scraper.py <URL>           # άλλη σελίδα με παρόμοια δομή
+    python euro_common_sides_scraper.py                 # 5, 2 και 1 λεπτό (COIN_VALUES)
+    python euro_common_sides_scraper.py 10 20 50        # όποιες αξίες σε λεπτά δοθούν (1, 2, 5, 10, 20, 50)
 """
 
 import os
@@ -23,14 +26,12 @@ from urllib.parse import urljoin, urlparse, unquote
 import requests
 from bs4 import BeautifulSoup
 
-DEFAULT_URL = "https://www.ecb.europa.eu/euro/coins/50cents/html/index.en.html"
+COIN_VALUES = [5, 2, 1]  # οι αξίες σε λεπτά που κατεβαίνουν αν δεν δοθούν στη γραμμή εντολών
+VALID_VALUES = (1, 2, 5, 10, 20, 50)
+
 OUTPUT_DIR = "euro_coins_images"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) euro-coins-scraper/1.0"}
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
-
-# Κρατάμε ΜΟΝΟ αρχεία που στο όνομά τους λένε "50cent" / "50cents" / "50_cent" / "50-cent"
-DENOMINATION_RE = re.compile(r"(?<!\d)50[_-]?cents?", re.IGNORECASE)
-DENOMINATION_LABEL = "50cent"
 
 # Φάκελοι/λέξεις που ΔΕΝ είναι εθνικές όψεις (κοινή όψη, σημαίες, εικονίδια, φόντο κ.λπ.)
 EXCLUDE_PATTERNS = re.compile(r"(common|flag|icon|logo|favicon|coin_bg)", re.IGNORECASE)
@@ -40,18 +41,28 @@ MAX_ATTEMPTS = 4     # προσπάθειες ανά εικόνα (ο server τ�
 RETRY_WAIT_SECONDS = 2  # αναμονή πριν από κάθε νέα προσπάθεια (διπλασιάζεται κάθε φορά)
 
 
+def page_url_for(cents):
+    # η ΕΚΤ γράφει "1cent" για το 1 λεπτό και "Ncents" για τα υπόλοιπα
+    return f"https://www.ecb.europa.eu/euro/coins/{cents}cent{'' if cents == 1 else 's'}/html/index.en.html"
+
+
+def denomination_re(cents):
+    # π.χ. "5cent" / "5cents" / "5_cent" / "5-cent", αλλά όχι "50cent" ή "15cent"
+    return re.compile(rf"(?<!\d){cents}[_-]?cents?", re.IGNORECASE)
+
+
 def fetch_page(session, url):
     response = session.get(url, timeout=30)
     response.raise_for_status()
     return response.text
 
 
-def is_coin_image(url):
+def is_coin_image(url, value_re):
     path = urlparse(url).path
     filename = os.path.basename(path)
     return (
         path.lower().endswith(IMAGE_EXTENSIONS)
-        and DENOMINATION_RE.search(filename) is not None
+        and value_re.search(filename) is not None
         and not EXCLUDE_PATTERNS.search(filename)
     )
 
@@ -76,7 +87,7 @@ def find_coin_title(img):
     return img.get("alt", "").strip()
 
 
-def find_coin_images(html, base_url):
+def find_coin_images(html, base_url, value_re):
     """Επιστρέφει λίστα από (URL εικόνας, τίτλος κέρματος), χωρίς διπλότυπα, με τη σειρά της σελίδας."""
     soup = BeautifulSoup(html, "html.parser")
     found = {}
@@ -85,15 +96,15 @@ def find_coin_images(html, base_url):
         if not src:
             continue
         absolute = urljoin(base_url, src.strip())
-        if is_coin_image(absolute) and absolute not in found:
+        if is_coin_image(absolute, value_re) and absolute not in found:
             found[absolute] = find_coin_title(img)
     return list(found.items())
 
 
-def make_filename(url, title, used_names):
+def make_filename(url, title, cents, value_re, used_names):
     """
     Καθαρό, μοναδικό όνομα αρχείου από τον τίτλο + τη σειρά/έτος του URL, π.χ.
-    Belgium_50cent_2008.jpg -> Belgium_50cent_2008.jpg, Vatican_50cent_SedeVacante.jpg -> Vatican_City_50cent_SedeVacante.jpg
+    Belgium_5cent_2008.jpg -> Belgium_5cent_2008.jpg, Vatican_5cent_SedeVacante.jpg -> Vatican_City_5cent_SedeVacante.jpg
     """
     stem, ext = os.path.splitext(unquote(os.path.basename(urlparse(url).path)))
     ext = ext.lower() if ext.lower() in IMAGE_EXTENSIONS else ".jpg"
@@ -102,10 +113,10 @@ def make_filename(url, title, used_names):
         # ό,τι μένει από το όνομα του URL εκτός από τη χώρα και την αξία (π.χ. έτος ή "SedeVacante")
         title_words = {w.lower() for w in re.findall(r"\w+", title)}
         extras = [
-            part for part in re.split(r"[_\-\s]+", DENOMINATION_RE.sub(" ", stem))
+            part for part in re.split(r"[_\-\s]+", value_re.sub(" ", stem))
             if part and part.lower() not in title_words and part.lower() != title.replace(" ", "").lower()
         ]
-        stem = "_".join([title, DENOMINATION_LABEL, *extras])
+        stem = "_".join([title, f"{cents}cent", *extras])
 
     stem = re.sub(r"[^\w\-]+", "_", stem).strip("_") or "coin"
 
@@ -170,33 +181,34 @@ def download_with_retries(session, url, path):
             wait *= 2
 
 
-def main():
-    page_url = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_URL
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+def download_denomination(session, cents):
+    """Κατεβάζει όλα τα σχέδια μίας αξίας στον φάκελο euro_coins_images/<αξία>cent. Επιστρέφει τα αρχεία που απέτυχαν."""
+    page_url = page_url_for(cents)
+    value_re = denomination_re(cents)
+    output_dir = os.path.join(OUTPUT_DIR, f"{cents}cent")
+    os.makedirs(output_dir, exist_ok=True)
 
-    session = requests.Session()
-    session.headers.update(HEADERS)
-
+    print(f"\n===== {cents} λεπτ{'ό' if cents == 1 else 'ά'} =====")
     print(f"Fetching page {page_url} ...")
     try:
         html = fetch_page(session, page_url)
     except requests.RequestException as e:
         print(f"[ERROR] Δεν ήταν δυνατή η λήψη της σελίδας: {e}")
-        sys.exit(1)
+        return [f"σελίδα {cents} λεπτών"]
 
-    coins = find_coin_images(html, page_url)
+    coins = find_coin_images(html, page_url, value_re)
     total = len(coins)
     countries = len({title for _, title in coins})
-    print(f"Βρέθηκαν {total} σχέδια κερμάτων 50 λεπτών από {countries} χώρες.\n")
+    print(f"Βρέθηκαν {total} σχέδια από {countries} χώρες.\n")
     if not total:
-        print("Δεν βρέθηκαν εικόνες 50 λεπτών. Ίσως η σελίδα έχει άλλη δομή ή φορτώνει το "
+        print("Δεν βρέθηκαν εικόνες. Ίσως η σελίδα έχει άλλη δομή ή φορτώνει το "
               "περιεχόμενο με JavaScript (τότε χρειάζεται Playwright/Selenium).")
-        return
+        return []
 
     # μισοτελειωμένα αρχεία από προηγούμενη εκτέλεση που διακόπηκε
-    for leftover in os.listdir(OUTPUT_DIR):
+    for leftover in os.listdir(output_dir):
         if leftover.endswith(".part"):
-            os.remove(os.path.join(OUTPUT_DIR, leftover))
+            os.remove(os.path.join(output_dir, leftover))
             print(f"Διαγράφηκε το μισοτελειωμένο αρχείο {leftover}")
 
     used_names = set()
@@ -204,8 +216,8 @@ def main():
     failed_files = []
 
     for index, (url, title) in enumerate(coins, start=1):
-        filename = make_filename(url, title, used_names)
-        path = os.path.join(OUTPUT_DIR, filename)
+        filename = make_filename(url, title, cents, value_re, used_names)
+        path = os.path.join(output_dir, filename)
 
         if os.path.exists(path) and os.path.getsize(path) > 0:
             print(f"[{index}/{total}] Skipping {filename} (υπάρχει ήδη)")
@@ -221,11 +233,35 @@ def main():
             failed_files.append(filename)
         time.sleep(DELAY_SECONDS)
 
-    print(f"\nΤέλος! Κατέβηκαν: {downloaded}, παραλείφθηκαν: {skipped}, αποτυχίες: {len(failed_files)}")
-    if failed_files:
-        print(f"Δεν κατέβηκαν: {', '.join(failed_files)}")
+    print(f"\nΚατέβηκαν: {downloaded}, παραλείφθηκαν: {skipped}, αποτυχίες: {len(failed_files)}")
+    print(f"Φάκελος: {os.path.abspath(output_dir)}")
+    return failed_files
+
+
+def main():
+    try:
+        values = [int(arg) for arg in sys.argv[1:]] or COIN_VALUES
+    except ValueError:
+        print(f"Δώσε αξίες σε λεπτά, π.χ.: python {os.path.basename(__file__)} 5 2 1")
+        sys.exit(1)
+    invalid = [v for v in values if v not in VALID_VALUES]
+    if invalid:
+        print(f"[ERROR] Μη έγκυρες αξίες: {invalid}. Επιτρέπονται: {', '.join(map(str, VALID_VALUES))}")
+        sys.exit(1)
+
+    session = requests.Session()
+    session.headers.update(HEADERS)
+
+    all_failed = []
+    for cents in values:
+        all_failed += download_denomination(session, cents)
+
+    print("\n===== Τέλος! =====")
+    if all_failed:
+        print(f"Δεν κατέβηκαν: {', '.join(all_failed)}")
         print("Τρέξε ξανά το script για να κατεβούν μόνο αυτά που λείπουν.")
-    print(f"Οι εικόνες βρίσκονται στον φάκελο: {os.path.abspath(OUTPUT_DIR)}")
+    else:
+        print("Όλες οι εικόνες κατέβηκαν επιτυχώς.")
 
 
 if __name__ == "__main__":

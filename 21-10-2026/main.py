@@ -24,7 +24,7 @@ class account:
             print(f"not enought balance")
 
     def Deposit(self,value):
-        self.balance += value
+        self.__balance += value
         print(f"new balance:{self.__balance}")
 
 

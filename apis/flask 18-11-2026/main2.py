@@ -1,14 +1,8 @@
-from flask import Flask, render_template, jsonify, requests, redirect, session
-
+from flask import Flask, render_template, jsonify, redirect, request, session
 import sqlite3
 
-#SESSIONS -> Χρησιμοποιούνται για απομνημόνευση πληροφοριών χρήστη διαδικτυακά όσο είναι Συνδεμένος (Logged)
-#session["username"] = kostas -> Αποθηκεύει το username
-#session.get("username") -> Διαβάζει το όνομα χρήστη αν υπάρχει από την session Αν δεν υπάρχει επιστρέφει None.
-#session.pop("username") -> Διαγράφει το όνομα χρήστη από την session
-#session.clear() -> Διαγράφει όλα τα στοιχεία από την session
-
 app = Flask(__name__)
+app.secret_key = "123456"  # ΠΟΛΥ ΣΗΜΑΝΤΙΚΟ: Χωρίς secret_key τα sessions δεν δουλεύουν στο Flask!
 
 db = "database.db"
 
@@ -17,24 +11,19 @@ def get_connection():
     conn.row_factory = sqlite3.Row
     return conn
 
-def init():
+def init_db():
     conn = get_connection()
-    conn.execute("CREATE TABLE IF NOT EXISTS logged_users (username TEXT PRIMARY KEY)")
+    # Δημιουργούμε έναν βασικό πίνακα users για να μην βαράει error το select
+    conn.execute("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, password TEXT)")
     conn.commit()
     conn.close()
 
-def insert(username):
-    conn = get_connection()
-    conn.execute("INSERT INTO logged_users (username) VALUES (?)", (username,))
-    conn.commit()
-    conn.close()
+# Τρέχουμε την αρχικοποίηση της βάσης
+init_db()
 
+# ΔΙΟΡΘΩΣΗ 1: Η συνάρτηση επιστρέφει καθαρά True ή False
 def is_logged_in():
-    username = session.get("username")
-    if not username or username == None:
-        return False,redirect("/login")
-    else:
-        return True,redirect("/dashboard")
+    return "username" in session
 
 #------------- END POINTS ----------------------
 @app.route("/")
@@ -42,31 +31,46 @@ def home():
     if is_logged_in():
         return redirect("/dashboard")
     else:
-        return "<h1>Αρχική</h1></a><a href='/login'>Είσοδος</a>"
+        return "<h1>Αρχική</h1><a href='/login'>Είσοδος</a>"
 
-@app.route("/login", methods=["GET","POST"])
+@app.route("/login", methods=["GET", "POST"])
 def login():
-
+    # Αν είναι ήδη συνδεδεμένος, δεν τον αφήνουμε να ξαναμπεί στο login
     if is_logged_in():
         return redirect("/dashboard")
 
-    if requests.method == "POST":
-        username = requests.form.get("username")
-        passwd = requests.form.get("password")
+    # ΔΙΟΡΘΩΣΗ 2: Χρησιμοποιούμε request (χωρίς 's')
+    if request.method == "POST":
+        username = request.form.get("username")
+        passwd = request.form.get("password")
 
-        database = get_connection()
-        insert(username)
-
-        user = database.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-        # fetchone()->Χρησιμοποιείται σε queries που επιστρέφουν αποτελέσματα 1 γραμμής
-        # fetchall()->Χρησιμοποιείται σε queries που επιστρέφουν αποτελέσματα >1 γραμμή
+        conn = get_connection()
+        # Ψάχνουμε αν υπάρχει ο χρήστης στη βάση με αυτό το username και password
+        user = conn.execute("SELECT * FROM users WHERE username = ? AND password = ?", (username, passwd)).fetchone()
+        conn.close()
 
         if user:
+            # Αν υπάρχει, αποθηκεύουμε το session
             session["username"] = username
-            #return redirect("/dashboard")
-            return redirect("https://www.127.0.0.1.com/dashboard")
+            return redirect("/dashboard")
+        else:
+            return "Λάθος username ή password! <a href='/login'>Ξαναδοκίμασε</a>"
+
     return render_template("login.html")
 
-@app.get("/dashboard")
+@app.route("/dashboard")
 def dashboard():
-    return render_template("dashboard.html") 
+    # Προστασία σελίδας: Αν δεν είναι συνδεδεμένος, τον διώχνουμε στο login
+    if not is_logged_in():
+        return redirect("/login")
+        
+    username = session.get("username")
+    return f"<h1>Καλωσόρισες στο Dashboard, {username}!</h1><a href='/logout'>Έξοδος</a>"
+
+@app.route("/logout")
+def logout():
+    session.clear() # Καθαρίζει το session
+    return redirect("/login")
+
+if __name__ == "__main__":
+    app.run(debug=True)

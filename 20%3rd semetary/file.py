@@ -28,6 +28,7 @@ def init_db():
                 course  TEXT NOT NULL,
                 g1      REAL NOT NULL,
                 g2      REAL NOT NULL,
+                
                 g3      REAL NOT NULL,
                 UNIQUE(student, course)
             )""")

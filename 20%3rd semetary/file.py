@@ -18,63 +18,69 @@ COURSES = [
     "Λειτουργικά Συστήματα",
 ]
 
+
+
+
+def run_sql(sql, params=()):
+    """Run one SQL statement and return all result rows."""
+    with sqlite3.connect(DB_PATH) as con:
+        return con.execute(sql, params).fetchall()
+
+
 def init_db():
     os.makedirs(FILES_DIR, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as con:
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS grades (
-                id      INTEGER PRIMARY KEY AUTOINCREMENT,
-                student TEXT NOT NULL,
-                course  TEXT NOT NULL,
-                g1      REAL NOT NULL,
-                g2      REAL NOT NULL,
-                
-                g3      REAL NOT NULL,
-                UNIQUE(student, course)
-            )""")
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS assignments (
-                id       INTEGER PRIMARY KEY AUTOINCREMENT,
-                student  TEXT NOT NULL,
-                course   TEXT NOT NULL,
-                filepath TEXT NOT NULL,
-                UNIQUE(student, course)
-            )""")
+    run_sql("""
+        CREATE TABLE IF NOT EXISTS grades (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            student TEXT NOT NULL,
+            course  TEXT NOT NULL,
+            g1      REAL NOT NULL,
+            g2      REAL NOT NULL,
+            g3      REAL NOT NULL,
+            UNIQUE(student, course)
+        )""")
+    run_sql("""
+        CREATE TABLE IF NOT EXISTS assignments (
+            id       INTEGER PRIMARY KEY AUTOINCREMENT,
+            student  TEXT NOT NULL,
+            course   TEXT NOT NULL,
+            filepath TEXT NOT NULL,
+            UNIQUE(student, course)
+        )""")
+
 
 def save_grades(student, course, g1, g2, g3):
-    with sqlite3.connect(DB_PATH) as con:
-        con.execute("""
-            INSERT INTO grades (student, course, g1, g2, g3) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(student, course) DO UPDATE SET g1=excluded.g1, g2=excluded.g2, g3=excluded.g3
-        """, (student, course, g1, g2, g3))
+    run_sql("""
+        INSERT INTO grades (student, course, g1, g2, g3) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(student, course) DO UPDATE SET g1=excluded.g1, g2=excluded.g2, g3=excluded.g3
+    """, (student, course, g1, g2, g3))
+
 
 def get_grades(student=None):
-    with sqlite3.connect(DB_PATH) as con:
-        if student:
-            cur = con.execute(
-                "SELECT student, course, g1, g2, g3 FROM grades WHERE student=? ORDER BY course",
-                (student,))
-        else:
-            cur = con.execute(
-                "SELECT student, course, g1, g2, g3 FROM grades ORDER BY student, course")
-        return cur.fetchall()
+    if student:
+        return run_sql("SELECT student, course, g1, g2, g3 FROM grades "
+                       "WHERE student=? ORDER BY course", (student,))
+    return run_sql("SELECT student, course, g1, g2, g3 FROM grades ORDER BY student, course")
+
 
 def save_assignment(student, course, filepath):
-    with sqlite3.connect(DB_PATH) as con:
-        con.execute("""
-            INSERT INTO assignments (student, course, filepath) VALUES (?, ?, ?)
-            ON CONFLICT(student, course) DO UPDATE SET filepath=excluded.filepath
-        """, (student, course, filepath))
+    run_sql("""
+        INSERT INTO assignments (student, course, filepath) VALUES (?, ?, ?)
+        ON CONFLICT(student, course) DO UPDATE SET filepath=excluded.filepath
+    """, (student, course, filepath))
+
 
 def get_assignment(student, course):
-    with sqlite3.connect(DB_PATH) as con:
-        row = con.execute(
-            "SELECT filepath FROM assignments WHERE student=? AND course=?",
-            (student, course)).fetchone()
-        return row[0] if row else None
+    rows = run_sql("SELECT filepath FROM assignments WHERE student=? AND course=?",
+                   (student, course))
+    return rows[0][0] if rows else None
+
 
 def average(g1, g2, g3):
     return round((g1 + g2 + g3) / 3, 2)
+
+
+
 
 class App(tk.Tk):
     def __init__(self):
@@ -82,6 +88,7 @@ class App(tk.Tk):
         self.title("Διαχείριση Εργασιών & Βαθμολογιών")
         self.resizable(False, False)
 
+      
         top = ttk.Frame(self, padding=10)
         top.pack(fill="x")
         ttk.Label(top, text="Όνομα φοιτητή:").pack(side="left")
@@ -89,6 +96,7 @@ class App(tk.Tk):
         ttk.Entry(top, textvariable=self.student_var, width=30).pack(side="left", padx=5)
         ttk.Button(top, text="Φόρτωση βαθμών", command=self.load_student).pack(side="left")
 
+  
         grid = ttk.LabelFrame(self, text="Βαθμολογίες (0 - 10)", padding=10)
         grid.pack(fill="x", padx=10)
         headers = ["Μάθημα", "Βαθμός 1", "Βαθμός 2", "Βαθμός 3", "Μ.Ο.", "Αποτέλεσμα", "Εργασία (PDF)"]
@@ -100,12 +108,12 @@ class App(tk.Tk):
         self.res_lbls = {}
         for r, course in enumerate(COURSES, start=1):
             ttk.Label(grid, text=course).grid(row=r, column=0, sticky="w", padx=4)
-            row_entries = []
-            for c in range(3):
+
+            self.entries[course] = []
+            for c in range(1, 4):
                 e = ttk.Entry(grid, width=8, justify="center")
-                e.grid(row=r, column=c + 1, padx=4, pady=2)
-                row_entries.append(e)
-            self.entries[course] = row_entries
+                e.grid(row=r, column=c, padx=4, pady=2)
+                self.entries[course].append(e)
 
             self.avg_lbls[course] = ttk.Label(grid, text="-", width=6, anchor="center")
             self.avg_lbls[course].grid(row=r, column=4)
@@ -119,6 +127,7 @@ class App(tk.Tk):
             ttk.Button(files, text="Άνοιγμα",
                        command=lambda co=course: self.open_pdf(co)).pack(side="left")
 
+      
         btns = ttk.Frame(self, padding=10)
         btns.pack(fill="x")
         ttk.Button(btns, text="Αποθήκευση & Υπολογισμός Μ.Ο.",
@@ -148,23 +157,21 @@ class App(tk.Tk):
         if not student:
             return
 
+       
         data = {}
         for course, row in self.entries.items():
-            values = []
+            data[course] = []
             for e in row:
-                txt = e.get().strip().replace(",", ".")
                 try:
-                    v = float(txt)
+                    v = float(e.get().strip().replace(",", "."))
+                    error = None if 0 <= v <= 10 else f"Ο βαθμός πρέπει να είναι 0-10 («{course}»)."
                 except ValueError:
-                    messagebox.showerror("Σφάλμα", f"Μη έγκυρος βαθμός στο μάθημα «{course}».")
+                    error = f"Μη έγκυρος βαθμός στο μάθημα «{course}»."
+                if error:
+                    messagebox.showerror("Σφάλμα", error)
                     e.focus()
                     return
-                if not 0 <= v <= 10:
-                    messagebox.showerror("Σφάλμα", f"Ο βαθμός πρέπει να είναι 0-10 («{course}»).")
-                    e.focus()
-                    return
-                values.append(v)
-            data[course] = values
+                data[course].append(v)
 
         lines = []
         for course, (g1, g2, g3) in data.items():
@@ -235,6 +242,7 @@ class App(tk.Tk):
         if not src.lower().endswith(".pdf"):
             messagebox.showerror("Σφάλμα", "Επιτρέπονται μόνο αρχεία .pdf")
             return
+
         safe = "".join(ch if ch.isalnum() else "_" for ch in f"{student}_{course}")
         dest = os.path.join(FILES_DIR, safe + ".pdf")
         shutil.copyfile(src, dest)
@@ -255,6 +263,7 @@ class App(tk.Tk):
             subprocess.run(["open", path])
         else:
             subprocess.run(["xdg-open", path])
+
 
 if __name__ == "__main__":
     init_db()

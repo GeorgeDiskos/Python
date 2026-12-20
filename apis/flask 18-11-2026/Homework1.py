@@ -40,5 +40,9 @@ def get_word():
         return jsonify({"message": "Δεν υπάρχει μήνυμα ακόμα"})
     return jsonify({"message": row["message"]})
 
+@app.route("/api/form", methods=["POST"])
+def post_word():
+    
+
 if __name__ == "__main__":
     app.run(debug=True)

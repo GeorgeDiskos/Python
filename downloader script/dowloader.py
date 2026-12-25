@@ -1,5 +1,10 @@
 """
-Spotify playlist -> audio file downloader.
+Audio / video downloader for Spotify, YouTube and other links.
+
+YouTube and other links (any of the sites yt-dlp supports) are downloaded directly,
+as audio or video; a playlist or channel link downloads every item in it.
+
+For Spotify:
 
 Spotify itself does not serve downloadable audio. This script reads the
 track list of a Spotify playlist (or album / single track), searches each
@@ -14,6 +19,8 @@ Requirements:
 Usage:
     python dowloader.py <spotify link> [-o OUTPUT_DIR] [-f mp3|m4a|opus|flac|wav] [-q 320]
                         [-s ytmusic|youtube]   (platform to search first)
+    python dowloader.py <youtube or other link> [-o OUTPUT_DIR] [-f mp3|...] [-q 320]
+    python dowloader.py <youtube or other link> --video [-f mp4|mkv|webm] [-q best|1080|720|...]
 
 Track list source:
     * With Spotify API keys (free app at https://developer.spotify.com/dashboard)
@@ -149,6 +156,156 @@ def test_credentials(client_id: str, client_secret: str) -> str | None:
         return msg.splitlines()[0][:200]
 
 
+# --------------------------------------------------------------------------- #
+# YouTube login (cookies)
+#
+# YouTube blocks computers that download a lot ("Sign in to confirm you're not a bot").
+# Downloading as a logged-in user makes that much rarer. yt-dlp can't log in with a
+# password, so it uses the login cookies of a browser where the user is logged in to
+# youtube.com, either read straight from the browser or from an exported cookies.txt.
+# Either way only the YouTube / Google cookies are copied to YT_COOKIES_PATH, a private
+# file every download then uses.
+# --------------------------------------------------------------------------- #
+YT_COOKIES_PATH = os.path.join(CONFIG_DIR, "youtube_cookies.txt")
+YT_LOGIN_COOKIES = {"LOGIN_INFO", "SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "__Secure-3PSID"}
+BROWSERS = {"firefox": "Firefox", "chrome": "Chrome", "edge": "Edge", "brave": "Brave",
+            "opera": "Opera", "vivaldi": "Vivaldi", "chromium": "Chromium"}
+_BROWSER_DIRS = {   # where each browser keeps its data on Windows: to list the installed ones first
+    "firefox": ("APPDATA", r"Mozilla\Firefox\Profiles"),
+    "chrome": ("LOCALAPPDATA", r"Google\Chrome\User Data"),
+    "edge": ("LOCALAPPDATA", r"Microsoft\Edge\User Data"),
+    "brave": ("LOCALAPPDATA", r"BraveSoftware\Brave-Browser\User Data"),
+    "opera": ("APPDATA", r"Opera Software\Opera Stable"),
+    "vivaldi": ("LOCALAPPDATA", r"Vivaldi\User Data"),
+    "chromium": ("LOCALAPPDATA", r"Chromium\User Data"),
+}
+
+
+def installed_browsers() -> list[str]:
+    """Browser keys, installed ones first (Firefox first among them: it works best)."""
+    def installed(b: str) -> bool:
+        env, sub = _BROWSER_DIRS[b]
+        return bool(os.getenv(env)) and os.path.isdir(os.path.join(os.getenv(env), sub))
+    return sorted(BROWSERS, key=lambda b: not installed(b))
+
+
+def youtube_login() -> dict:
+    """The saved login: {'browser': 'firefox'} or {'file': '<path>'}, or {} when not logged in."""
+    login_ = load_config().get("youtube") or {}
+    return login_ if login_ and os.path.exists(YT_COOKIES_PATH) else {}
+
+
+class _QuietLogger:
+    def __init__(self) -> None:
+        self.messages: list[str] = []
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    info = debug
+
+    def warning(self, msg: str, only_once: bool = False) -> None:
+        self.messages.append(ANSI_RE.sub("", str(msg)))
+
+    error = warning
+
+
+def _read_youtube_cookies(login_: dict):
+    """Returns (cookie jar with only the YouTube/Google cookies, account cookie names found)."""
+    from yt_dlp.cookies import YoutubeDLCookieJar, extract_cookies_from_browser
+
+    if login_.get("browser"):
+        browser = login_["browser"]
+        logger = _QuietLogger()
+        try:
+            jar = extract_cookies_from_browser(browser, logger=logger)
+        except Exception as e:
+            text = _error_text(e)
+            if "could not copy" in text.lower() or "permission" in text.lower() or "being used" in text.lower():
+                raise DownloaderError(f"{BROWSERS[browser]} is open and has locked its cookies. Close it "
+                                      "completely (also from the taskbar tray) and try again.") from e
+            if "could not find" in text.lower():
+                raise DownloaderError(f"{BROWSERS[browser]} doesn't seem to be installed for this user.") from e
+            raise DownloaderError(f"Could not read the cookies of {BROWSERS[browser]}: {text}") from e
+    else:
+        path = login_.get("file") or ""
+        if not os.path.isfile(path):
+            raise DownloaderError("The cookies.txt file was not found.")
+        jar = YoutubeDLCookieJar(path)
+        try:
+            jar.load(ignore_discard=True, ignore_expires=True)
+        except Exception as e:
+            raise DownloaderError("This isn't a cookies.txt file (Netscape format). Export it again "
+                                  "with the \u201cGet cookies.txt LOCALLY\u201d extension.") from e
+
+    keep = YoutubeDLCookieJar(YT_COOKIES_PATH)
+    for c in jar:
+        if c.value and c.domain.lstrip(".").endswith(("youtube.com", "google.com")):
+            keep.set_cookie(c)
+    found = {c.name for c in keep if c.domain.lstrip(".").endswith("youtube.com")} & YT_LOGIN_COOKIES
+    return keep, found
+
+
+def save_youtube_login(login_: dict) -> None:
+    """
+    Check that the browser / cookies.txt holds a YouTube login and keep its cookies.
+    Raises DownloaderError with a message for the user when it doesn't.
+    """
+    jar, found = _read_youtube_cookies(login_)
+    if not found:
+        where = BROWSERS.get(login_.get("browser"), "this file")
+        hint = ""
+        if login_.get("browser") and login_["browser"] != "firefox":
+            hint = (f" On Windows, {where} encrypts its cookies in a way that can't be read from "
+                    "outside the browser, so this often fails even when you are logged in. "
+                    "Use a cookies.txt file instead (or Firefox).")
+        if login_.get("browser"):
+            raise DownloaderError(f"No YouTube login was found in {where}. Log in at youtube.com there "
+                                  f"first.{hint}")
+        raise DownloaderError("No YouTube login was found in this file. Export it while you are logged in "
+                              "at youtube.com.")
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    jar.save(ignore_discard=True, ignore_expires=True)
+    save_config({**load_config(), "youtube": login_})
+
+
+def refresh_youtube_login() -> str | None:
+    """
+    Before a download session: with a browser login, copy its newest cookies (YouTube changes
+    them often). Returns a warning when that fails; the cookies saved last time are kept.
+    """
+    login_ = youtube_login()
+    if not login_.get("browser"):
+        return None
+    try:
+        jar, found = _read_youtube_cookies(login_)
+    except DownloaderError as e:
+        return f"Using the YouTube login saved earlier: {e}"
+    if found:
+        jar.save(ignore_discard=True, ignore_expires=True)
+        return None
+    return f"You seem to be logged out of YouTube in {BROWSERS[login_['browser']]}; using the login saved earlier."
+
+
+def youtube_logout() -> None:
+    cfg = load_config()
+    cfg.pop("youtube", None)
+    save_config(cfg)
+    if os.path.exists(YT_COOKIES_PATH):
+        os.remove(YT_COOKIES_PATH)
+
+
+def _cookie_opts() -> dict:
+    """yt-dlp options that make downloads use the YouTube login, if there is one."""
+    return {"cookiefile": YT_COOKIES_PATH} if youtube_login() else {}
+
+
+def is_bot_block(text: str) -> bool:
+    """YouTube's 'Sign in to confirm you're not a bot' (it blocks a computer for a while)."""
+    t = text.lower()
+    return "not a bot" in t or "sign in to confirm" in t or "http error 429" in t
+
+
 @dataclass
 class Track:
     title: str
@@ -164,6 +321,13 @@ class Track:
     def filename(self) -> str:
         name = f"{self.artists[0] if self.artists else 'Unknown'} - {self.title}"
         return INVALID_CHARS.sub("_", name).strip(" .")[:150]
+
+    @property
+    def label(self) -> str:
+        """How the song is shown and copied: 'Artist - Title'."""
+        return f"{self.artist} - {self.title}"
+
+    copy_text = search_text = label
 
 
 # --------------------------------------------------------------------------- #
@@ -321,7 +485,7 @@ def search_ytmusic(track: Track, limit: int = 5) -> list[dict]:
 def search_youtube(track: Track, limit: int = 5) -> list[dict]:
     """Search regular YouTube (has more uploads, but also more fan/live versions)."""
     query = f"ytsearch{limit}:{track.artist} - {track.title} audio"
-    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True}) as ydl:
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": True, **_cookie_opts()}) as ydl:
         entries = ydl.extract_info(query, download=False).get("entries") or []
     return [
         {
@@ -387,86 +551,342 @@ def score(candidate: dict, track: Track) -> float:
     return s
 
 
-def find_candidates(track: Track, order: list[str], log=print) -> list[dict]:
-    """
-    Search the platforms in `order`. Stop at the first one with a good match;
-    otherwise fall through to the next. Returns every candidate, best first.
-    """
-    found: list[dict] = []
-    for source in order:
-        try:
-            results = SEARCHERS[source](track)
-        except Exception as e:
-            log(f"    {SOURCES[source]} search failed: {e}")
-            continue
-        for c in results:
-            c["score"] = score(c, track)
-        found += results
-        if any(c["score"] <= GOOD_MATCH for c in results):
-            break
-        log(f"    no good match on {SOURCES[source]}, trying the next platform")
-    return sorted(found, key=lambda c: c["score"])
+def good_matches(track: Track, source: str) -> list[dict]:
+    """Exact matches for the song on one platform, best first. A weak match is usually a different song."""
+    results = SEARCHERS[source](track)
+    for c in results:
+        c["score"] = score(c, track)
+    return sorted((c for c in results if c["score"] <= GOOD_MATCH), key=lambda c: c["score"])
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _error_text(e: Exception) -> str:
+    """First line of a yt-dlp error without colour codes and the 'ERROR:' prefix."""
+    text = ANSI_RE.sub("", str(e)).strip().splitlines()[0] if str(e).strip() else type(e).__name__
+    text = re.sub(r"^(error:\s*)+", "", text, flags=re.I).strip()
+    # Drop yt-dlp's command-line advice ("Use --cookies ... See https://...")
+    return re.split(r"\.?\s+(?:Use --|See\s+https?://)|\s*\(caused by |;\s*please report this issue", text)[0].strip()
 
 
 # --------------------------------------------------------------------------- #
 # Downloading
 # --------------------------------------------------------------------------- #
+AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac", "wav"]
+AUDIO_QUALITIES = ["128", "192", "256", "320"]          # kbps, for the lossy formats
+VIDEO_FORMATS = ["mp4", "mkv", "webm"]
+VIDEO_QUALITIES = ["best", "2160", "1440", "1080", "720", "480", "360"]   # max height in pixels
+
+
+def _size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}"
+        n /= 1024
+    return ""
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    return f"{seconds // 3600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}" if seconds >= 3600 \
+        else f"{seconds // 60}:{seconds % 60:02d}"
+
+
+PP_TEXT = {   # what each yt-dlp post-processing step is shown as (yt-dlp drops the "FFmpeg" prefix)
+    "ExtractAudio": "Converting to audio…",
+    "Merger": "Joining video and audio…",
+    "VideoRemuxer": "Preparing the video file…",
+    "Metadata": "Writing tags…",
+    "EmbedThumbnail": "Adding the cover picture…",
+}
+VIDEO_SHARE = 0.85   # of a video+audio download, the video part is usually most of the size
+
+
+def _progress_hooks(progress) -> dict:
+    """
+    yt-dlp hooks that call progress(fraction, text) for one item: fraction is 0..1 for the whole
+    item (or None when the size is unknown). A video is often downloaded as a video file and then
+    an audio file; the two are combined so the bar goes from 0 to 100% once.
+    """
+    if not progress:
+        return {}
+    import time
+
+    state = {"last": 0.0, "file": None, "offset": 0.0, "share": 1.0, "part": ""}
+
+    def hook(d: dict) -> None:
+        info = d.get("info_dict") or {}
+        name = d.get("filename") or d.get("tmpfilename")
+        if name != state["file"]:   # a new file has started
+            prev_video_only = state["part"] == "video"
+            state["file"] = name
+            if info.get("acodec") == "none" and info.get("vcodec") not in (None, "none"):
+                state.update(offset=0.0, share=VIDEO_SHARE, part="video")      # audio comes next
+            elif prev_video_only and info.get("vcodec") == "none":
+                state.update(offset=VIDEO_SHARE, share=1 - VIDEO_SHARE, part="audio")
+            else:
+                state.update(offset=0.0, share=1.0, part="")
+
+        if d.get("status") == "finished":
+            progress(state["offset"] + state["share"], "Downloaded" if state["part"] != "video"
+                     else "Downloading the audio…")
+            return
+        if d.get("status") != "downloading":
+            return
+        now = time.monotonic()
+        if now - state["last"] < 0.15:   # a few updates a second is plenty
+            return
+        state["last"] = now
+
+        done = d.get("downloaded_bytes") or 0
+        total = d.get("total_bytes") or d.get("total_bytes_estimate")
+        if total:
+            frac = min(done / total, 1.0)
+        elif d.get("fragment_count"):
+            frac = min((d.get("fragment_index") or 0) / d["fragment_count"], 1.0)
+        else:
+            frac = None
+        bits = []
+        if frac is not None:
+            whole = state["offset"] + state["share"] * frac
+            bits.append(f"{whole * 100:.0f}%")
+        else:
+            whole = None
+        if state["part"]:
+            bits.append(state["part"])
+        bits.append(f"{_size(done)} of {_size(total)}" if total else _size(done))
+        if d.get("speed"):
+            bits.append(f"{_size(d['speed'])}/s")
+        if d.get("eta") is not None and frac is not None:
+            bits.append(f"{_duration(d['eta'])} left")
+        progress(whole, " · ".join(bits))
+
+    def pp_hook(d: dict) -> None:
+        if d.get("status") == "started" and d.get("postprocessor") in PP_TEXT:
+            progress(1.0, PP_TEXT[d["postprocessor"]])
+
+    return {"progress_hooks": [hook], "postprocessor_hooks": [pp_hook]}
+
+
+def _ydl_opts(out_dir: str, filename: str, kind: str, fmt: str, quality: str, progress=None) -> dict:
+    """
+    yt-dlp options to save one item as audio (kind 'audio') or video (kind 'video').
+    progress(fraction, text), if given, is told how far the download is.
+    """
+    opts = {
+        "outtmpl": os.path.join(out_dir, f"{filename}.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "no_color": True,
+        "noplaylist": True,   # a 'watch?v=...&list=...' link means that one video
+        **_cookie_opts(),
+        **_progress_hooks(progress),
+    }
+    if kind == "video":
+        sort = [] if quality == "best" else [f"res:{quality}"]
+        if fmt == "mp4":
+            # At the same resolution prefer H.264/AAC: it plays everywhere (AV1/VP9 in mp4 often don't)
+            sort += ["vcodec:h264", "ext:mp4:m4a"]
+        thumbs = fmt in ("mp4", "mkv")
+        opts.update({
+            "format": "bv*+ba/b",
+            "format_sort": sort,
+            "merge_output_format": fmt,
+            "postprocessors": [{"key": "FFmpegVideoRemuxer", "preferedformat": fmt},
+                               {"key": "FFmpegMetadata", "add_metadata": True}],
+        })
+    else:
+        thumbs = fmt in ("mp3", "m4a", "opus", "flac")
+        opts.update({
+            "format": "bestaudio/best",
+            "postprocessors": [
+                {"key": "FFmpegExtractAudio", "preferredcodec": fmt, "preferredquality": quality},
+                {"key": "FFmpegMetadata", "add_metadata": True},
+            ],
+        })
+    opts["writethumbnail"] = thumbs
+    if thumbs:
+        opts["postprocessors"].append({"key": "EmbedThumbnail"})
+    return opts
+
+
 def download_track(track: Track, out_dir: str, fmt: str, quality: str,
-                   order: list[str] | None = None, log=print) -> str:
-    """Returns 'ok (<platform>)', 'skipped (already exists)' or an error text."""
+                   order: list[str] | None = None, log=print, progress=None) -> str:
+    """Returns 'ok (<platform>)', 'skipped (already exists)', 'not found (...)' or 'error: ...'."""
     target = os.path.join(out_dir, f"{track.filename}.{fmt}")
     if os.path.exists(target):
         return "skipped (already exists)"
 
-    candidates = find_candidates(track, order or ["ytmusic", "youtube"], log)
-    if not candidates:
-        return "not found"
-
-    thumbs = fmt in ("mp3", "m4a", "opus", "flac")
-    postprocessors = [
-        {"key": "FFmpegExtractAudio", "preferredcodec": fmt, "preferredquality": quality},
-        {"key": "FFmpegMetadata", "add_metadata": True},
-    ]
-    if thumbs:
-        postprocessors.append({"key": "EmbedThumbnail"})
-    opts = {
-        "format": "bestaudio/best",
-        "outtmpl": os.path.join(out_dir, f"{track.filename}.%(ext)s"),
-        "quiet": True,
-        "no_warnings": True,
-        "noprogress": True,
-        "writethumbnail": thumbs,
-        "postprocessors": postprocessors,
-        # Overwrite the YouTube tags with the Spotify ones
-        "postprocessor_args": {
-            "ffmpeg": [
-                "-metadata", f"title={track.title}",
-                "-metadata", f"artist={track.artist}",
-                "-metadata", f"album={track.album}",
-            ]
-        },
+    opts = _ydl_opts(out_dir, track.filename, "audio", fmt, quality, progress)
+    # Overwrite the YouTube tags with the Spotify ones
+    opts["postprocessor_args"] = {
+        "ffmpeg": [
+            "-metadata", f"title={track.title}",
+            "-metadata", f"artist={track.artist}",
+            "-metadata", f"album={track.album}",
+        ]
     }
 
-    # If the best video can't be downloaded (removed, region-locked...), try the next ones.
+    # Platform by platform: when there is no exact match, or none of the matches can be
+    # downloaded (removed, region-locked...), go on to the next platform.
+    order = order or ["ytmusic", "youtube"]
     last_error = ""
-    for c in candidates[:3]:
+    for n, source in enumerate(order):
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([f"https://www.youtube.com/watch?v={c['id']}"])
-            note = "" if c["score"] <= GOOD_MATCH else ", weak match"
-            return f"ok ({SOURCES[c['source']]}{note})"
+            candidates = good_matches(track, source)
         except Exception as e:
-            last_error = str(e).splitlines()[0]
-    return f"error: {last_error}"
+            last_error = f"{SOURCES[source]} search failed: {_error_text(e)}"
+            log(f"    {last_error}")
+            continue
+        for c in candidates[:3]:
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([f"https://www.youtube.com/watch?v={c['id']}"])
+                return f"ok ({SOURCES[source]})"
+            except Exception as e:
+                last_error = _error_text(e)
+        if n + 1 < len(order):
+            why = "download failed" if candidates else "no exact match"
+            log(f"    {why} on {SOURCES[source]}, trying {SOURCES[order[n + 1]]}")
+    if last_error:
+        return f"error: {last_error}"
+    return "not found (no exact match on YouTube Music or YouTube)"
+
+
+FAILED_FILE = "not_downloaded.txt"
+_OLD_FAILED_FILE = "not_found.txt"   # name used by an earlier version
+
+
+# --------------------------------------------------------------------------- #
+# Any other link: YouTube and the many sites yt-dlp supports
+# --------------------------------------------------------------------------- #
+def link_host(link: str) -> str:
+    from urllib.parse import urlparse
+
+    host = urlparse(link if "://" in link else f"https://{link}").hostname or ""
+    return host.lower().removeprefix("www.").removeprefix("m.")
+
+
+def is_spotify_link(link: str) -> bool:
+    return link.startswith("spotify:") or link_host(link).endswith("spotify.com")
+
+
+def is_youtube_link(link: str) -> bool:
+    host = link_host(link)
+    return host in ("youtu.be", "youtube.com", "music.youtube.com") or host.endswith(".youtube.com")
+
+
+@dataclass
+class MediaItem:
+    """One video or song from a YouTube (or other site) link."""
+    title: str
+    url: str
+    uploader: str = ""
+
+    @property
+    def artist(self) -> str:   # shown in the same column as a Spotify artist
+        return self.uploader
+
+    @property
+    def filename(self) -> str:
+        return INVALID_CHARS.sub("_", self.title).strip(" .")[:150] or "download"
+
+    @property
+    def label(self) -> str:
+        return self.title
+
+    @property
+    def copy_text(self) -> str:   # the link: paste it into a browser or another downloader
+        return self.url
+
+    search_text = label
+
+
+def _entry_url(entry: dict) -> str:
+    url = entry.get("webpage_url") or entry.get("url") or ""
+    if url and "://" not in url and entry.get("id") and str(entry.get("ie_key", "")).startswith("Youtube"):
+        url = f"https://www.youtube.com/watch?v={entry['id']}"
+    return url
+
+
+def get_media(link: str, log=print) -> tuple[str, list[MediaItem], bool]:
+    """
+    Read a YouTube / other link without downloading.
+    Returns (name, items, is_playlist): a playlist or channel gives many items.
+    """
+    if "://" not in link:
+        link = f"https://{link}"
+    log("Reading the link…")
+    opts = {"quiet": True, "no_warnings": True, "no_color": True,
+            "extract_flat": "in_playlist", "noplaylist": True, **_cookie_opts()}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(link, download=False)
+    except Exception as e:
+        raise DownloaderError(f"Could not read this link:\n{_error_text(e)}") from e
+    if not info:
+        raise DownloaderError("Nothing to download was found at this link.")
+
+    if info.get("_type") == "playlist" or info.get("entries") is not None:
+        items = []
+        for e in info.get("entries") or []:
+            url = _entry_url(e or {})
+            if url:
+                items.append(MediaItem(e.get("title") or e.get("id") or url, url,
+                                       e.get("channel") or e.get("uploader") or ""))
+        return info.get("title") or "Playlist", items, True
+
+    if info.get("is_live"):
+        raise DownloaderError("This is a live stream. It can be downloaded once it has ended.")
+    item = MediaItem(info.get("title") or info.get("id") or "download", info.get("webpage_url") or link,
+                     info.get("channel") or info.get("uploader") or info.get("extractor_key") or "")
+    return item.title, [item], False
+
+
+def download_media(item: MediaItem, out_dir: str, kind: str, fmt: str, quality: str, log=print,
+                   progress=None) -> str:
+    """kind is 'audio' or 'video'. Returns 'ok (...)', 'skipped (already exists)' or 'error: ...'."""
+    if os.path.exists(os.path.join(out_dir, f"{item.filename}.{fmt}")):
+        return "skipped (already exists)"
+    try:
+        with yt_dlp.YoutubeDL(_ydl_opts(out_dir, item.filename, kind, fmt, quality, progress)) as ydl:
+            ydl.download([item.url])
+    except Exception as e:
+        return f"error: {_error_text(e)}"
+    return f"ok ({fmt})"
+
+
+def save_failed(out_dir: str, failed: list[tuple]) -> str | None:
+    """
+    Write what wasn't downloaded to not_downloaded.txt, one item per line ('Artist - Title' for
+    Spotify songs, the link for anything else), ready to paste. Returns the file's path.
+    """
+    path = os.path.join(out_dir, FAILED_FILE)
+    old = os.path.join(out_dir, _OLD_FAILED_FILE)
+    if os.path.exists(old):
+        os.remove(old)
+    if not failed:
+        if os.path.exists(path):
+            os.remove(path)  # an older list from a previous run is no longer true
+        return None
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(t.copy_text for t, _ in failed) + "\n")
+    return path
 
 
 # --------------------------------------------------------------------------- #
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Download the songs of a Spotify playlist as audio files.")
-    parser.add_argument("link", nargs="?", help="Spotify playlist / album / track link")
+    parser = argparse.ArgumentParser(
+        description="Download audio or video from a Spotify, YouTube or other link (any site yt-dlp supports).")
+    parser.add_argument("link", nargs="?", help="Spotify playlist / album / track, YouTube or other link")
     parser.add_argument("-o", "--output", default="downloads", help="output folder (default: downloads)")
-    parser.add_argument("-f", "--format", default="mp3", choices=["mp3", "m4a", "opus", "flac", "wav"])
-    parser.add_argument("-q", "--quality", default="320", help="bitrate in kbps for lossy formats (default: 320)")
+    parser.add_argument("-v", "--video", action="store_true", help="save video instead of audio (not for Spotify)")
+    parser.add_argument("-f", "--format", help=f"audio: {'|'.join(AUDIO_FORMATS)} (default mp3); "
+                                                f"video: {'|'.join(VIDEO_FORMATS)} (default mp4)")
+    parser.add_argument("-q", "--quality", help="audio: bitrate in kbps (default 320); "
+                                                "video: max height such as 1080, or best (default)")
     parser.add_argument("--set-keys", action="store_true",
                         help="save your Spotify API Client ID / Secret (needed for playlists over 100 songs)")
     parser.add_argument("--login", action="store_true", help="log in with Spotify (opens the browser)")
@@ -503,33 +923,52 @@ def main() -> None:
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg was not found on PATH. Install it first (e.g. 'winget install ffmpeg').")
 
-    link = args.link or input("Paste the Spotify playlist link: ").strip()
+    kind = "video" if args.video else "audio"
+    fmt = args.format or ("mp4" if args.video else "mp3")
+    quality = args.quality or ("best" if args.video else "320")
+    if fmt not in (VIDEO_FORMATS if args.video else AUDIO_FORMATS):
+        sys.exit(f"{fmt} is not a {kind} format. Choose one of: {', '.join(VIDEO_FORMATS if args.video else AUDIO_FORMATS)}")
+
+    link = args.link or input("Paste the link: ").strip()
+    spotify = is_spotify_link(link)
+    if spotify and args.video:
+        sys.exit("Spotify links can only be saved as audio.")
     try:
-        name, tracks = get_tracks(link, warn=lambda m: print(f"WARNING: {m}"))
+        if spotify:
+            name, tracks = get_tracks(link, warn=lambda m: print(f"WARNING: {m}"))
+            playlist = True
+        else:
+            name, tracks, playlist = get_media(link)
     except DownloaderError as e:
         sys.exit(str(e))
     if not tracks:
-        sys.exit("No tracks found.")
+        sys.exit("Nothing to download was found.")
 
-    out_dir = os.path.join(args.output, INVALID_CHARS.sub("_", name).strip(" ."))
+    out_dir = os.path.join(args.output, INVALID_CHARS.sub("_", name).strip(" .")) if playlist else args.output
     os.makedirs(out_dir, exist_ok=True)
-    print(f"\n'{name}': {len(tracks)} tracks -> {os.path.abspath(out_dir)}\n")
+    print(f"\n'{name}': {len(tracks)} items -> {os.path.abspath(out_dir)}\n")
 
     order = [args.search] + [s for s in SOURCES if s != args.search]
-    failed = []
+    failed: list[tuple] = []
     for i, track in enumerate(tracks, 1):
-        label = f"[{i}/{len(tracks)}] {track.artist} - {track.title}"
+        label = f"[{i}/{len(tracks)}] {track.label}"
         try:
-            status = download_track(track, out_dir, args.format, args.quality, order)
-        except Exception as e:  # keep going if one song fails
-            status = f"error: {e}"
+            if spotify:
+                status = download_track(track, out_dir, fmt, quality, order)
+            else:
+                status = download_media(track, out_dir, kind, fmt, quality)
+        except Exception as e:  # keep going if one item fails
+            status = f"error: {_error_text(e)}"
         print(f"{label}: {status}")
         if not status.startswith(("ok", "skipped")):
-            failed.append(label)
+            failed.append((track, status))
 
     print(f"\nDone. {len(tracks) - len(failed)}/{len(tracks)} downloaded.")
-    if failed:
-        print("Failed:\n  " + "\n  ".join(failed))
+    path = save_failed(out_dir, failed)
+    if path:
+        print(f"Not downloaded ({len(failed)}):")
+        print("  " + "\n  ".join(f"{t.copy_text}    [{why}]" for t, why in failed))
+        print(f"This list was saved to {os.path.abspath(path)}")
 
 
 if __name__ == "__main__":

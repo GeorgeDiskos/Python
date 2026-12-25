@@ -1,13 +1,15 @@
 """
-Desktop UI for the Spotify playlist downloader (dowloader.py).
+Desktop UI for the audio / video downloader (dowloader.py): Spotify, YouTube or any other link.
 
 Run:  python gui.py
 """
 
 import os
 import queue
+import random
 import shutil
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from tkinter import filedialog, messagebox, ttk
@@ -21,15 +23,30 @@ MUTED = "#b3b3b3"
 GREEN = "#1db954"
 RED = "#e05656"
 YELLOW = "#e0b356"
+BLUE = "#4fa3ff"
 
 SEARCH_OPTIONS = ["YouTube Music → YouTube", "YouTube → YouTube Music"]
+SOURCES = {"spotify": "Spotify", "youtube": "YouTube", "other": "Other link"}
+KINDS = {"audio": "Audio", "video": "Video"}
+HINTS = {
+    "spotify": "Finds every song of a Spotify playlist, album or track on YouTube Music / YouTube "
+               "and saves it as an audio file.",
+    "youtube": "Downloads a YouTube video, playlist or channel as audio or video.",
+    "other": "Downloads audio or video from a link on almost any site (SoundCloud, Vimeo, TikTok, "
+             "X, Instagram, Facebook, direct file links…).",
+}
+PLACEHOLDERS = {
+    "spotify": "Paste a Spotify playlist, album or track link to start.",
+    "youtube": "Paste a YouTube video, playlist or channel link to start.",
+    "other": "Paste a link from any site to start.",
+}
 STATUS_COLORS = {"weak": YELLOW, "ok": GREEN, "skipped": MUTED, "downloading": "#4fa3ff", "failed": RED, "waiting": MUTED}
 
 
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("Spotify Playlist Downloader")
+        self.title("Media Downloader")
         self.geometry("1100x640")
         self.minsize(720, 480)
         self.configure(bg=BG)
@@ -40,14 +57,23 @@ class App(tk.Tk):
         self.out_dir = ""
 
         self.link_var = tk.StringVar()
-        self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Music", "Spotify Downloads"))
+        self.folder_var = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads", "Media Downloader"))
+        self.source_var = tk.StringVar(value="spotify")
+        self.kind_var = tk.StringVar(value="audio")
         self.format_var = tk.StringVar(value="mp3")
         self.quality_var = tk.StringVar(value="320")
         self.search_var = tk.StringVar(value=SEARCH_OPTIONS[0])
-        self.status_var = tk.StringVar(value="Paste a Spotify playlist, album or track link to start.")
+        self.status_var = tk.StringVar()
+        self.hint_var = tk.StringVar()
+        self.labels: list[str] = []
+        self.noun = "songs"
+        # the format / quality picked for each type, so switching back keeps them
+        self.choice = {"audio": ("mp3", "320"), "video": ("mp4", "Best")}
+        self.shown_kind = "audio"
 
         self._style()
         self._build()
+        self._update_mode()
         self.after(100, self._poll_events)
 
     # ------------------------------------------------------------------ UI --
@@ -73,11 +99,24 @@ class App(tk.Tk):
         s.map("TButton", background=[("active", "#3a3a3a"), ("disabled", "#1a1a1a")], foreground=[("disabled", "#555")])
         s.configure("Accent.TButton", background=GREEN, foreground="#000", font=("Segoe UI Semibold", 10))
         s.map("Accent.TButton", background=[("active", "#1ed760"), ("disabled", "#14532d")])
+        # Segmented choice (Spotify | YouTube | Other link): radio buttons drawn as buttons
+        s.configure("Seg.Toolbutton", background="#2a2a2a", foreground=FG, borderwidth=0, padding=(14, 6),
+                    anchor="center")
+        s.map("Seg.Toolbutton",
+              background=[("disabled", "#1a1a1a"), ("selected", GREEN), ("active", "#3a3a3a")],
+              foreground=[("disabled", "#555"), ("selected", "#000")])
 
         s.configure("Treeview", background=PANEL, fieldbackground=PANEL, foreground=FG, rowheight=26, borderwidth=0)
         s.configure("Treeview.Heading", background="#2a2a2a", foreground=MUTED, borderwidth=0, font=("Segoe UI", 9))
         s.map("Treeview", background=[("selected", "#333")])
         s.configure("Horizontal.TProgressbar", background=GREEN, troughcolor=PANEL, borderwidth=0, thickness=8)
+        s.configure("Item.Horizontal.TProgressbar", background=BLUE, troughcolor=PANEL, borderwidth=0, thickness=8)
+        s.configure("Small.TLabel", foreground=MUTED, font=("Segoe UI", 9))
+        for name in ("Opt.TRadiobutton", "Opt.TCheckbutton"):   # plain radio / check boxes on the dark theme
+            s.configure(name, background=BG, foreground=FG, indicatorbackground=PANEL, indicatorforeground=GREEN,
+                        focuscolor=BG)
+            s.map(name, background=[("active", BG)], foreground=[("disabled", "#555")],
+                  indicatorbackground=[("selected", PANEL), ("active", "#2a2a2a")])
 
     def _build(self) -> None:
         root = ttk.Frame(self, padding=20)
@@ -85,13 +124,37 @@ class App(tk.Tk):
 
         header = ttk.Frame(root)
         header.pack(fill="x")
-        ttk.Label(header, text="Spotify Playlist Downloader", style="Title.TLabel").pack(side="left")
-        ttk.Button(header, text="Spotify API…", command=self._open_api_settings).pack(side="right")
-        self.api_label = ttk.Label(header)
+        ttk.Label(header, text="Media Downloader", style="Title.TLabel").pack(side="left")
+        ttk.Button(header, text="YouTube login…", command=self._open_youtube_login).pack(side="right")
+        self.yt_label = ttk.Label(header)
+        self.yt_label.pack(side="right", padx=(10, 10))
+        self._refresh_youtube_label()
+        self.api_box = ttk.Frame(header)   # only shown for Spotify
+        ttk.Button(self.api_box, text="Spotify API…", command=self._open_api_settings).pack(side="right")
+        self.api_label = ttk.Label(self.api_box)
         self.api_label.pack(side="right", padx=10)
         self._refresh_api_label()
-        ttk.Label(root, text="Finds every song of a playlist on YouTube Music / YouTube and saves it as an audio file.",
-                  style="Muted.TLabel").pack(anchor="w", pady=(0, 14))
+        ttk.Label(root, textvariable=self.hint_var, style="Muted.TLabel").pack(anchor="w", pady=(0, 14))
+
+        # What to download: source + audio / video
+        row = ttk.Frame(root)
+        row.pack(fill="x", pady=(0, 10))
+        ttk.Label(row, text="Source", width=8).pack(side="left")
+        self.source_btns = []
+        for key, text in SOURCES.items():
+            b = ttk.Radiobutton(row, text=text, value=key, variable=self.source_var, style="Seg.Toolbutton",
+                                command=self._update_mode, width=10)
+            b.pack(side="left", padx=(0, 2))
+            self.source_btns.append(b)
+        ttk.Label(row, text="Type").pack(side="left", padx=(24, 6))
+        self.kind_btns = {}
+        for key, text in KINDS.items():
+            b = ttk.Radiobutton(row, text=text, value=key, variable=self.kind_var, style="Seg.Toolbutton",
+                                command=self._update_mode, width=8)
+            b.pack(side="left", padx=(0, 2))
+            self.kind_btns[key] = b
+        self.kind_note = ttk.Label(row, style="Muted.TLabel")
+        self.kind_note.pack(side="left", padx=(10, 0))
 
         # Link row
         row = ttk.Frame(root)
@@ -113,14 +176,16 @@ class App(tk.Tk):
         row = ttk.Frame(root)
         row.pack(fill="x", pady=(0, 12))
         ttk.Label(row, text="Format", width=8).pack(side="left")
-        ttk.Combobox(row, textvariable=self.format_var, values=["mp3", "m4a", "opus", "flac", "wav"],
-                     state="readonly", width=7).pack(side="left")
+        self.format_box = ttk.Combobox(row, textvariable=self.format_var, state="readonly", width=7)
+        self.format_box.pack(side="left")
         ttk.Label(row, text="Quality").pack(side="left", padx=(16, 6))
-        ttk.Combobox(row, textvariable=self.quality_var, values=["128", "192", "256", "320"],
-                     state="readonly", width=5).pack(side="left")
-        ttk.Label(row, text="kbps", style="Muted.TLabel").pack(side="left", padx=(4, 0))
-        ttk.Label(row, text="Search").pack(side="left", padx=(16, 6))
-        ttk.Combobox(row, textvariable=self.search_var, values=SEARCH_OPTIONS,
+        self.quality_box = ttk.Combobox(row, textvariable=self.quality_var, state="readonly", width=6)
+        self.quality_box.pack(side="left")
+        self.unit_label = ttk.Label(row, style="Muted.TLabel")
+        self.unit_label.pack(side="left", padx=(4, 0))
+        self.search_box = ttk.Frame(row)   # only shown for Spotify
+        ttk.Label(self.search_box, text="Search").pack(side="left", padx=(16, 6))
+        ttk.Combobox(self.search_box, textvariable=self.search_var, values=SEARCH_OPTIONS,
                      state="readonly", width=24).pack(side="left")
 
         self.open_btn = ttk.Button(row, text="Open folder", command=self._open_folder, state="disabled")
@@ -130,10 +195,25 @@ class App(tk.Tk):
         self.start_btn = ttk.Button(row, text="Download", style="Accent.TButton", command=self.start)
         self.start_btn.pack(side="right")
 
-        # Progress + status (packed at the bottom first so they always stay visible)
+        # Progress + status (packed at the bottom first so they always stay visible):
+        #   Current  [=====       ]  45% · 15.2 MB of 25.2 MB · 590 KB/s · 0:16 left   <- the file downloading now
+        #   Overall  [=========== ]  12 of 535                                         <- the whole playlist
         ttk.Label(root, textvariable=self.status_var, style="Muted.TLabel").pack(side="bottom", anchor="w")
-        self.progress = ttk.Progressbar(root, mode="determinate")
-        self.progress.pack(side="bottom", fill="x", pady=(12, 6))
+        bars = ttk.Frame(root)
+        bars.pack(side="bottom", fill="x", pady=(12, 6))
+        bars.columnconfigure(1, weight=1)
+        ttk.Label(bars, text="Current", width=8).grid(row=0, column=0, sticky="w")
+        self.item_bar = ttk.Progressbar(bars, mode="determinate", maximum=100,
+                                        style="Item.Horizontal.TProgressbar")
+        self.item_bar.grid(row=0, column=1, sticky="we")
+        self.item_text = ttk.Label(bars, style="Small.TLabel", width=52)
+        self.item_text.grid(row=0, column=2, sticky="w", padx=(10, 0))
+        ttk.Label(bars, text="Overall", width=8).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.progress = ttk.Progressbar(bars, mode="determinate")
+        self.progress.grid(row=1, column=1, sticky="we", pady=(6, 0))
+        self.overall_text = ttk.Label(bars, style="Small.TLabel", width=52)
+        self.overall_text.grid(row=1, column=2, sticky="w", padx=(10, 0), pady=(6, 0))
+        self.item_busy = False   # the bar is sliding back and forth: size not known yet
 
         # Warning banner (hidden until needed)
         self.notice = ttk.Label(root, style="Warn.TLabel", wraplength=1000, justify="left")
@@ -177,14 +257,74 @@ class App(tk.Tk):
         self.start_btn.configure(state="disabled" if running else "normal")
         self.stop_btn.configure(state="normal" if running else "disabled")
         self.link_entry.configure(state="disabled" if running else "normal")
+        for b in self.source_btns:
+            b.configure(state="disabled" if running else "normal")
+        if running:
+            for b in self.kind_btns.values():
+                b.configure(state="disabled")
+        else:
+            self._update_mode()
+
+    def _update_mode(self) -> None:
+        """Show the options that fit the chosen source and type."""
+        source = self.source_var.get()
+        if source == "spotify":
+            self.kind_var.set("audio")   # Spotify songs are found on YouTube Music as audio
+        kind = self.kind_var.get()
+        self.kind_btns["video"].configure(state="disabled" if source == "spotify" else "normal")
+        self.kind_btns["audio"].configure(state="normal")
+        self.kind_note.configure(text="Spotify: audio only" if source == "spotify" else "")
+
+        if kind != self.shown_kind:   # remember the old type's choice, bring back this one's
+            self.choice[self.shown_kind] = (self.format_var.get(), self.quality_var.get())
+            self.shown_kind = kind
+            self.format_var.set(self.choice[kind][0])
+            self.quality_var.set(self.choice[kind][1])
+        if kind == "video":
+            self.format_box.configure(values=dl.VIDEO_FORMATS)
+            self.quality_box.configure(values=["Best"] + [f"{q}p" for q in dl.VIDEO_QUALITIES[1:]])
+            self.unit_label.configure(text="")
+        else:
+            self.format_box.configure(values=dl.AUDIO_FORMATS)
+            self.quality_box.configure(values=dl.AUDIO_QUALITIES)
+            self.unit_label.configure(text="kbps")
+
+        if source == "spotify":
+            self.search_box.pack(side="left")
+            self.api_box.pack(side="right")
+        else:
+            self.search_box.pack_forget()
+            self.api_box.pack_forget()
+        self.hint_var.set(HINTS[source])
+        self.tree.heading("artist", text="Artist" if source == "spotify" else "Channel / uploader")
+        if not (self.worker and self.worker.is_alive()) and not self.tree.get_children():
+            self.status_var.set(PLACEHOLDERS[source])
+
+    def _check_link(self, source: str, link: str) -> str | None:
+        """A message when the link doesn't fit the chosen source."""
+        if source == "spotify" and not dl.is_spotify_link(link):
+            if dl.is_youtube_link(link):
+                return "This is a YouTube link. Choose \u201cYouTube\u201d as the source."
+            return "This isn't a Spotify link. Choose \u201cOther link\u201d for links from other sites."
+        if source != "spotify" and dl.is_spotify_link(link):
+            return "This is a Spotify link. Choose \u201cSpotify\u201d as the source."
+        if source == "youtube" and not dl.is_youtube_link(link):
+            return "This isn't a YouTube link. Choose \u201cOther link\u201d for links from other sites."
+        return None
 
     def start(self) -> None:
         if self.worker and self.worker.is_alive():
             return
         link = self.link_var.get().strip()
+        source, kind = self.source_var.get(), self.kind_var.get()
         if not link:
-            messagebox.showwarning("Missing link", "Paste a Spotify playlist link first.")
+            messagebox.showwarning("Missing link", "Paste a link first.")
             return
+        problem = self._check_link(source, link)
+        if problem:
+            messagebox.showwarning("Wrong source", problem)
+            return
+        quality = self.quality_var.get().lower().removesuffix("p")   # "1080p" -> "1080", "Best" -> "best"
         if not shutil.which("ffmpeg"):
             messagebox.showerror("ffmpeg missing", "ffmpeg was not found on PATH.\nInstall it with: winget install ffmpeg")
             return
@@ -192,12 +332,14 @@ class App(tk.Tk):
         self.tree.delete(*self.tree.get_children())
         self._show_notice("")
         self.progress.configure(value=0, maximum=1)
+        self._item_progress(0, "")
+        self.overall_text.configure(text="")
         self.stop_flag.clear()
         self._set_running(True)
-        self.status_var.set("Reading the playlist from Spotify…")
+        self.status_var.set("Reading the playlist from Spotify…" if source == "spotify" else "Reading the link…")
         self.worker = threading.Thread(
             target=self._run,
-            args=(link, self.folder_var.get(), self.format_var.get(), self.quality_var.get(),
+            args=(source, link, self.folder_var.get(), kind, self.format_var.get(), quality,
                   ["ytmusic", "youtube"] if self.search_var.get() == SEARCH_OPTIONS[0] else ["youtube", "ytmusic"]),
             daemon=True,
         )
@@ -206,7 +348,7 @@ class App(tk.Tk):
     def stop(self) -> None:
         self.stop_flag.set()
         self.stop_btn.configure(state="disabled")
-        self.status_var.set("Stopping after the current song…")
+        self.status_var.set("Stopping after the current download…")
 
     def _show_notice(self, text: str) -> None:
         if text:
@@ -218,66 +360,133 @@ class App(tk.Tk):
     def _refresh_api_label(self) -> None:
         if dl.get_credentials() and dl.is_logged_in():
             user = dl.load_config().get("user_name", "Spotify")
-            self.api_label.configure(text=f"✓ Logged in as {user}: no song limit for your playlists",
-                                     style="Good.TLabel")
+            self.api_label.configure(text=f"✓ Spotify: {user}", style="Good.TLabel")
         elif dl.get_credentials():
-            self.api_label.configure(text="API keys saved. Log in to read more than 100 songs",
-                                     style="Warn.TLabel")
+            self.api_label.configure(text="Spotify: log in for over 100 songs", style="Warn.TLabel")
         else:
-            self.api_label.configure(text=f"No Spotify API keys: max {dl.EMBED_LIMIT} songs per playlist",
-                                     style="Muted.TLabel")
+            self.api_label.configure(text=f"Spotify: max {dl.EMBED_LIMIT} songs", style="Muted.TLabel")
 
     def _open_api_settings(self) -> None:
         ApiSettings(self)
 
+    def _refresh_youtube_label(self) -> None:
+        login = dl.youtube_login()
+        if login:
+            how = dl.BROWSERS.get(login.get("browser"), "cookies.txt")
+            self.yt_label.configure(text=f"✓ YouTube: logged in ({how})", style="Good.TLabel")
+        else:
+            self.yt_label.configure(text="YouTube: not logged in", style="Muted.TLabel")
+
+    def _open_youtube_login(self) -> None:
+        YouTubeLogin(self)
+
     # -------------------------------------------------- background worker --
-    def _run(self, link: str, folder: str, fmt: str, quality: str, order: list[str]) -> None:
+    def _run(self, source: str, link: str, folder: str, kind: str, fmt: str, quality: str,
+             order: list[str]) -> None:
         """Runs in a thread; talks to the UI only through self.events."""
+        info = lambda m: self.events.put(("info", m))
+        warning = dl.refresh_youtube_login()   # newest cookies from the browser, if logged in that way
+        if warning:
+            self.events.put(("warn", warning))
         try:
-            name, tracks = dl.get_tracks(
-                link,
-                log=lambda m: self.events.put(("info", m)),
-                warn=lambda m: self.events.put(("warn", m)),
-            )
+            if source == "spotify":
+                name, tracks = dl.get_tracks(link, log=info, warn=lambda m: self.events.put(("warn", m)))
+                playlist = True
+            else:
+                name, tracks, playlist = dl.get_media(link, log=info)
         except dl.DownloaderError as e:
             self.events.put(("error", str(e)))
             return
         except Exception as e:
-            self.events.put(("error", f"Could not read the playlist:\n{e}"))
+            self.events.put(("error", f"Could not read the link:\n{e}"))
             return
         if not tracks:
-            self.events.put(("error", "No tracks found in this link."))
+            self.events.put(("error", "Nothing to download was found at this link."))
             return
 
-        out_dir = os.path.join(folder, dl.INVALID_CHARS.sub("_", name).strip(" ."))
-        os.makedirs(out_dir, exist_ok=True)
-        self.events.put(("tracks", name, out_dir, tracks))
+        # A playlist / album / channel gets its own folder; a single video goes straight into the folder.
+        out_dir = os.path.join(folder, dl.INVALID_CHARS.sub("_", name).strip(" .")) if playlist else folder
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError as e:
+            self.events.put(("error", f"Could not create the folder {out_dir}:\n{e}"))
+            return
+        noun = "songs" if source == "spotify" else ("videos" if kind == "video" else "items")
+        self.events.put(("tracks", name, out_dir, tracks, noun))
 
-        ok = failed = 0
+        ok = 0
+        failed: list[tuple] = []   # (song or video, why it wasn't downloaded)
+
+        def finish(stopped: bool) -> None:
+            path = None
+            if failed or not stopped:  # a stopped run keeps the old list of the songs it didn't reach
+                try:
+                    path = dl.save_failed(out_dir, failed)
+                except OSError:
+                    pass
+            self.events.put(("done", ok, failed, stopped, path))
+
+        # Downloads that go through YouTube: pause a little between them, YouTube blocks
+        # computers that download one video right after the other for long.
+        uses_youtube = source == "spotify" or dl.is_youtube_link(link)
+        pause = uses_youtube and len(tracks) > 1 and dl.load_config().get("pause_between", True)
+        blocked = 0            # YouTube "not a bot" errors in a row
+        downloaded_last = False
+
         for i, track in enumerate(tracks):
+            if pause and downloaded_last:
+                wait = random.uniform(3, 7)
+                self.events.put(("progress", i, 0, f"Waiting {wait:.0f} s before the next download…"))
+                end = time.monotonic() + wait
+                while time.monotonic() < end and not self.stop_flag.is_set():
+                    time.sleep(0.1)
             if self.stop_flag.is_set():
-                self.events.put(("done", ok, failed, True))
+                finish(True)
                 return
             self.events.put(("status", i, "downloading", "Downloading…"))
+            log = lambda msg, i=i: self.events.put(("status", i, "downloading", msg.strip().capitalize()))
+            progress = lambda frac, text, i=i: self.events.put(("progress", i, frac, text))
             try:
-                result = dl.download_track(
-                    track, out_dir, fmt, quality, order,
-                    log=lambda msg, i=i: self.events.put(("status", i, "downloading", msg.strip().capitalize())),
-                )
+                if source == "spotify":
+                    result = dl.download_track(track, out_dir, fmt, quality, order, log=log, progress=progress)
+                else:
+                    result = dl.download_media(track, out_dir, kind, fmt, quality, log=log, progress=progress)
             except Exception as e:
-                result = f"error: {str(e).splitlines()[0][:80]}"
+                result = f"error: {dl._error_text(e)}"
+            downloaded_last = result.startswith("ok")
             if result.startswith("ok"):
                 ok += 1
-                source = result[4:-1]  # "ok (YouTube Music)" -> "YouTube Music"
-                tag = "weak" if "weak" in source else "ok"
-                self.events.put(("status", i, tag, f"Done · {source}"))
+                blocked = 0
+                where = result[4:-1]  # "ok (YouTube Music)" -> "YouTube Music"
+                self.events.put(("status", i, "ok", f"Done · {where}"))
             elif result.startswith("skipped"):
                 ok += 1
                 self.events.put(("status", i, "skipped", "Already exists"))
             else:
-                failed += 1
-                self.events.put(("status", i, "failed", result.capitalize()))
-        self.events.put(("done", ok, failed, False))
+                why = result[0].upper() + result[1:]
+                failed.append((track, why))
+                self.events.put(("status", i, "failed", why))
+                blocked = blocked + 1 if dl.is_bot_block(why) else 0
+                if blocked >= 3:   # the rest would fail the same way: stop, so they can be tried later
+                    self.events.put(("blocked", bool(dl.youtube_login())))
+                    finish(True)
+                    return
+        finish(False)
+
+    def _item_progress(self, frac: float | None, text: str) -> None:
+        """Bar of the file downloading now: frac 0..1, or None to slide while the size is unknown."""
+        if frac is None:
+            if not self.item_busy:
+                self.item_bar.configure(mode="indeterminate")
+                self.item_bar.start(12)
+                self.item_busy = True
+        else:
+            if self.item_busy:
+                self.item_bar.stop()
+                self.item_bar.configure(mode="determinate")
+                self.item_busy = False
+            self.item_bar.configure(value=frac * 100)
+        self.item_text.configure(text=text)
 
     def _poll_events(self) -> None:
         try:
@@ -292,6 +501,18 @@ class App(tk.Tk):
         if kind == "info":
             self.status_var.set(event[1])
 
+        elif kind == "blocked":
+            logged_in = event[1]
+            text = ("YouTube has blocked downloads from this computer for now (\u201cconfirm you're not a "
+                    "bot\u201d), so the download was stopped. ")
+            if logged_in:
+                text += ("Wait an hour or two and press Download again: what was already downloaded is "
+                         "skipped. If it keeps happening, log in again with \u201cYouTube login…\u201d.")
+            else:
+                text += ("Log in with \u201cYouTube login…\u201d (top right) and press Download again: "
+                         "what was already downloaded is skipped.")
+            self._show_notice("⚠  " + text)
+
         elif kind == "warn":
             self._show_notice("⚠  " + event[1])
 
@@ -301,14 +522,16 @@ class App(tk.Tk):
             messagebox.showerror("Error", event[1])
 
         elif kind == "tracks":
-            _, name, out_dir, tracks = event
+            _, name, out_dir, tracks, self.noun = event
             self.out_dir = out_dir
             self.open_btn.configure(state="normal")
             self.total = len(tracks)
+            self.labels = [t.label for t in tracks]
             self.progress.configure(maximum=self.total, value=0)
+            self.overall_text.configure(text=f"0 of {self.total} {self.noun}" if self.total > 1 else "0 of 1")
             for i, t in enumerate(tracks):
                 self.tree.insert("", "end", iid=str(i), values=(i + 1, t.title, t.artist, "Waiting"), tags=("waiting",))
-            self.status_var.set(f"{name} — {self.total} songs")
+            self.status_var.set(f"{name} — {self.total} {self.noun}" if self.total > 1 else name)
 
         elif kind == "status":
             _, i, tag, text = event
@@ -317,18 +540,128 @@ class App(tk.Tk):
             self.tree.item(str(i), values=values, tags=(tag,))
             if tag == "downloading" and text == "Downloading…":
                 self.tree.see(str(i))
-                self.status_var.set(f"Downloading {i + 1} of {self.total}: {values[2]} - {values[1]}")
+                self.status_var.set(f"Downloading {i + 1} of {self.total}: {self.labels[i]}")
+                self._item_progress(0, "Searching…" if self.noun == "songs" else "Starting…")
             elif tag != "downloading":
                 # step() wraps back to 0 when full, so set the value directly
                 self.progress.configure(value=float(self.progress["value"]) + 1)
+                done = int(float(self.progress["value"]))
+                self.overall_text.configure(text=f"{done} of {self.total} {self.noun}" if self.total > 1
+                                            else f"{done} of 1")
+                if tag == "failed":
+                    self._item_progress(0, "Not downloaded")
+                else:
+                    self._item_progress(1, "Done" if tag == "ok" else "Already exists")
+
+        elif kind == "progress":
+            _, i, frac, text = event
+            self._item_progress(frac, text)
+            # the table row shows the percentage too
+            values = list(self.tree.item(str(i), "values"))
+            first = text.split(" · ")[0]
+            pct = first if first.endswith("%") else ""
+            values[3] = f"Downloading {pct}" if pct else text
+            self.tree.item(str(i), values=values, tags=("downloading",))
 
         elif kind == "done":
-            _, ok, failed, stopped = event
+            _, ok, failed, stopped, path = event
             self._set_running(False)
             msg = f"{'Stopped' if stopped else 'Finished'}: {ok} downloaded"
             if failed:
-                msg += f", {failed} failed"
+                msg += f", {len(failed)} not downloaded"
             self.status_var.set(msg + ".")
+            if failed:
+                FailedDialog(self, failed, path, self.noun)
+
+
+class FailedDialog(tk.Toplevel):
+    """Everything that wasn't downloaded, so the user can copy each one and look for it by hand."""
+
+    def __init__(self, app: "App", failed: list, path: str | None, noun: str = "songs") -> None:
+        super().__init__(app)
+        self.title(f"{noun.capitalize()} not downloaded")
+        self.configure(bg=BG)
+        self.geometry(f"900x520+{app.winfo_rootx() + 60}+{app.winfo_rooty() + 50}")
+        self.minsize(520, 300)
+        self.transient(app)
+        self.lines = [t.label for t, _ in failed]         # shown
+        self.copies = [t.copy_text for t, _ in failed]    # copied: 'Artist - Title', or the link
+        self.searches = [t.search_text for t, _ in failed]
+        links = any(c != line for c, line in zip(self.copies, self.lines))
+
+        f = ttk.Frame(self, padding=20)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=f"{len(failed)} {noun if len(failed) > 1 else noun.rstrip('s')} not downloaded",
+                  style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, text="Double-click a row (or select it and press Ctrl+C) to copy " +
+                          ("its link." if links else "it, then paste it into YouTube."),
+                  style="Muted.TLabel", justify="left").pack(anchor="w", pady=(4, 10))
+
+        buttons = ttk.Frame(f)
+        buttons.pack(side="bottom", fill="x", pady=(12, 0))
+        if path:
+            ttk.Label(f, text=f"The list is also saved in {path}", style="Muted.TLabel",
+                      font=("Segoe UI", 8), wraplength=840, justify="left").pack(side="bottom", anchor="w",
+                                                                                  pady=(8, 0))
+
+        box = ttk.Frame(f)
+        box.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(box, columns=("n", "song", "why"), show="headings", selectmode="extended")
+        for col, text, width, stretch in (("n", "#", 40, False), ("song", "Title", 420, True),
+                                          ("why", "Reason", 360, True)):
+            self.tree.heading(col, text=text, anchor="w")
+            self.tree.column(col, width=width, stretch=stretch, anchor="w")
+        self.tree.tag_configure("copied", foreground=MUTED)
+        for i, (line, (_, why)) in enumerate(zip(self.lines, failed)):
+            self.tree.insert("", "end", iid=str(i), values=(i + 1, line, why))
+        scroll = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        self.tree.bind("<Double-Button-1>", lambda _: self._copy_selected())
+        self.tree.bind("<Control-c>", lambda _: self._copy_selected())
+        if self.lines:
+            self.tree.selection_set("0")
+            self.tree.focus("0")
+        self.tree.focus_set()
+
+        ttk.Button(buttons, text="Copy", style="Accent.TButton", command=self._copy_selected).pack(side="left")
+        ttk.Button(buttons, text="Copy all", command=self._copy_all).pack(side="left", padx=8)
+        ttk.Button(buttons, text="Search on YouTube", command=lambda: self._search("youtube")).pack(side="left")
+        ttk.Button(buttons, text="Search on YouTube Music",
+                   command=lambda: self._search("ytmusic")).pack(side="left", padx=8)
+        ttk.Button(buttons, text="Close", command=self.destroy).pack(side="right")
+        self.copied = ttk.Label(buttons, style="Good.TLabel")
+        self.copied.pack(side="right", padx=8)
+        self.bind("<Escape>", lambda _: self.destroy())
+
+    def _selected(self) -> list[int]:
+        return sorted(int(iid) for iid in self.tree.selection())
+
+    def _set_clipboard(self, text: str, note: str) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.copied.configure(text=note)
+
+    def _copy_selected(self) -> None:
+        rows = self._selected()
+        if not rows:
+            return
+        self._set_clipboard("\n".join(self.copies[i] for i in rows),
+                            f"Copied: {self.copies[rows[0]][:60]}" if len(rows) == 1 else f"Copied {len(rows)}")
+        for i in rows:  # grey out what was already copied, so it's easy to see where you are
+            self.tree.item(str(i), tags=("copied",))
+
+    def _copy_all(self) -> None:
+        self._set_clipboard("\n".join(self.copies), f"Copied all {len(self.copies)}")
+
+    def _search(self, site: str) -> None:
+        from urllib.parse import quote_plus
+
+        base = {"youtube": "https://www.youtube.com/results?search_query=",
+                "ytmusic": "https://music.youtube.com/search?q="}[site]
+        for i in self._selected()[:10]:  # don't open dozens of tabs by accident
+            webbrowser.open(base + quote_plus(self.searches[i]))
 
 
 class ApiSettings(tk.Toplevel):
@@ -483,6 +816,174 @@ class ApiSettings(tk.Toplevel):
         dl.logout()
         self.app._refresh_api_label()
         self.destroy()
+
+    def _message(self, text: str, style: str) -> None:
+        self.msg_var.set(text)
+        self.msg.configure(style=style)
+
+
+class YouTubeLogin(tk.Toplevel):
+    """Log in to YouTube with the cookies of a browser or of a cookies.txt file."""
+
+    INTRO = (
+        "When one computer downloads a lot, YouTube blocks it for a while (\u201cSign in to confirm you're\n"
+        "not a bot\u201d). Downloading as a logged-in user makes that much rarer. Your password is never\n"
+        "used: the app uses the login of a browser where you are logged in to youtube.com."
+    )
+    FILE_STEPS = (
+        "1.  Install the \u201cGet cookies.txt LOCALLY\u201d extension in Chrome / Edge / Brave.\n"
+        "2.  Open youtube.com and make sure you are logged in.\n"
+        "3.  Click the extension, then \u201cExport\u201d: it saves a youtube.com cookies.txt file.\n"
+        "4.  Choose that file below and click Test & Save. (Then you can delete the exported file.)"
+    )
+
+    def __init__(self, app: "App") -> None:
+        super().__init__(app)
+        self.app = app
+        self.title("YouTube login")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.transient(app)
+        self.grab_set()
+
+        login = dl.youtube_login() or dl.load_config().get("youtube") or {}
+        browsers = dl.installed_browsers()
+        self.mode_var = tk.StringVar(value="browser" if login.get("browser") else "file")
+        self.browser_var = tk.StringVar(value=dl.BROWSERS[login.get("browser") or browsers[0]])
+        self.file_var = tk.StringVar(value=login.get("file", ""))
+        self.pause_var = tk.BooleanVar(value=dl.load_config().get("pause_between", True))
+        self.msg_var = tk.StringVar()
+
+        f = ttk.Frame(self, padding=20)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="YouTube login", style="Title.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, text=self.INTRO, style="Muted.TLabel", justify="left").grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(6, 14))
+
+        # Option 1: cookies.txt (works with every browser)
+        ttk.Radiobutton(f, text="Use a cookies.txt file (works with every browser, recommended)",
+                        value="file", variable=self.mode_var, style="Opt.TRadiobutton",
+                        command=self._mode_changed).grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, text=self.FILE_STEPS, style="Muted.TLabel", justify="left").grid(
+            row=3, column=0, columnspan=3, sticky="w", padx=(24, 0), pady=(4, 6))
+        file_row = ttk.Frame(f)
+        file_row.grid(row=4, column=0, columnspan=3, sticky="we", padx=(24, 0))
+        self.file_entry = ttk.Entry(file_row, textvariable=self.file_var, width=60)
+        self.file_entry.pack(side="left", fill="x", expand=True)
+        self.file_btn = ttk.Button(file_row, text="Browse…", command=self._browse)
+        self.file_btn.pack(side="left", padx=(8, 0))
+        self.ext_btn = ttk.Button(file_row, text="Get the extension", command=lambda: webbrowser.open(
+            "https://chromewebstore.google.com/search/Get%20cookies.txt%20LOCALLY"))
+        self.ext_btn.pack(side="left", padx=(8, 0))
+
+        # Option 2: straight from a browser
+        ttk.Radiobutton(f, text="Use the login of my browser", value="browser", variable=self.mode_var,
+                        style="Opt.TRadiobutton", command=self._mode_changed).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(16, 0))
+        browser_row = ttk.Frame(f)
+        browser_row.grid(row=6, column=0, columnspan=3, sticky="we", padx=(24, 0), pady=(4, 0))
+        self.browser_box = ttk.Combobox(browser_row, textvariable=self.browser_var, state="readonly", width=14,
+                                        values=[dl.BROWSERS[b] for b in browsers])
+        self.browser_box.pack(side="left")
+        ttk.Label(browser_row, style="Muted.TLabel", justify="left",
+                  text="Firefox works best. Chrome, Edge, Brave and Opera lock and encrypt their\n"
+                       "cookies on Windows, so this usually fails with them: then use a cookies.txt file."
+                  ).pack(side="left", padx=(12, 0))
+
+        ttk.Separator(f).grid(row=7, column=0, columnspan=3, sticky="we", pady=16)
+        ttk.Checkbutton(f, text="Wait a few seconds between downloads from YouTube (recommended: "
+                                "makes blocks much rarer)",
+                        variable=self.pause_var, style="Opt.TCheckbutton", command=self._save_pause).grid(
+            row=8, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, style="Muted.TLabel", justify="left",
+                  text="Even logged in, YouTube still limits how much one account downloads, so very big "
+                       "playlists may\nneed a break now and then. Downloading a lot can get an account "
+                       "flagged: a second Google account\nis the safest choice.").grid(
+            row=9, column=0, columnspan=3, sticky="w", pady=(6, 0))
+
+        self.msg = ttk.Label(f, textvariable=self.msg_var, wraplength=620, justify="left")
+        self.msg.grid(row=10, column=0, columnspan=3, sticky="w", pady=(12, 0))
+
+        buttons = ttk.Frame(f)
+        buttons.grid(row=11, column=0, columnspan=3, sticky="e", pady=(16, 0))
+        self.logout_btn = ttk.Button(buttons, text="Log out", command=self._logout)
+        self.logout_btn.pack(side="left")
+        ttk.Button(buttons, text="Close", command=self.destroy).pack(side="left", padx=8)
+        self.save_btn = ttk.Button(buttons, text="Test & Save", style="Accent.TButton", command=self._save)
+        self.save_btn.pack(side="left")
+
+        ttk.Label(f, text=f"The login is kept on this computer only, in {dl.YT_COOKIES_PATH}",
+                  style="Muted.TLabel", font=("Segoe UI", 8)).grid(row=12, column=0, columnspan=3, sticky="w",
+                                                                   pady=(12, 0))
+        self._mode_changed()
+        if dl.youtube_login():
+            self._message("✓ You are logged in. Test & Save again if downloads start failing.", "Good.TLabel")
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.geometry(f"+{app.winfo_rootx() + 60}+{app.winfo_rooty() + 40}")
+
+    def _mode_changed(self) -> None:
+        file_mode = self.mode_var.get() == "file"
+        for w in (self.file_entry, self.file_btn, self.ext_btn):
+            w.configure(state="normal" if file_mode else "disabled")
+        self.browser_box.configure(state="disabled" if file_mode else "readonly")
+        self.logout_btn.configure(state="normal" if dl.youtube_login() else "disabled")
+
+    def _browse(self) -> None:
+        path = filedialog.askopenfilename(parent=self, title="Choose the exported cookies.txt",
+                                          filetypes=[("Cookies file", "*.txt"), ("All files", "*.*")],
+                                          initialdir=os.path.join(os.path.expanduser("~"), "Downloads"))
+        if path:
+            self.file_var.set(path)
+
+    def _save_pause(self) -> None:
+        dl.save_config({**dl.load_config(), "pause_between": bool(self.pause_var.get())})
+
+    def _save(self) -> None:
+        if self.mode_var.get() == "file":
+            path = self.file_var.get().strip()
+            if not path:
+                self._message("Choose the cookies.txt file first.", "Warn.TLabel")
+                return
+            login = {"file": path}
+        else:
+            key = next(k for k, v in dl.BROWSERS.items() if v == self.browser_var.get())
+            login = {"browser": key}
+        self.save_btn.configure(state="disabled")
+        self._message("Checking…", "Muted.TLabel")
+        result: dict = {}
+
+        def work() -> None:
+            try:
+                dl.save_youtube_login(login)
+            except dl.DownloaderError as e:
+                result["error"] = str(e)
+            except Exception as e:
+                result["error"] = dl._error_text(e)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+
+        def check() -> None:
+            if not self.winfo_exists():
+                return
+            if thread.is_alive():
+                self.after(200, check)
+                return
+            self.save_btn.configure(state="normal")
+            if "error" in result:
+                self._message(result["error"], "Warn.TLabel")
+            else:
+                self._message("✓ Logged in to YouTube. Downloads now use this login.", "Good.TLabel")
+            self._mode_changed()
+            self.app._refresh_youtube_label()
+
+        check()
+
+    def _logout(self) -> None:
+        dl.youtube_logout()
+        self._message("Logged out of YouTube.", "Muted.TLabel")
+        self._mode_changed()
+        self.app._refresh_youtube_label()
 
     def _message(self, text: str, style: str) -> None:
         self.msg_var.set(text)

@@ -15,6 +15,7 @@ import webbrowser
 from tkinter import filedialog, messagebox, ttk
 
 import dowloader as dl
+import organizer
 
 BG = "#121212"
 PANEL = "#1e1e1e"
@@ -171,6 +172,8 @@ class App(tk.Tk):
         ttk.Label(row, text="Save to", width=8).pack(side="left")
         ttk.Entry(row, textvariable=self.folder_var).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="Browse…", command=self._browse).pack(side="left", padx=(8, 0))
+        self.organize_btn = ttk.Button(row, text="Organize songs…", command=self._open_organizer)
+        self.organize_btn.pack(side="left", padx=(8, 0))
 
         # Options + actions row
         row = ttk.Frame(root)
@@ -253,7 +256,11 @@ class App(tk.Tk):
         if os.path.isdir(path):
             os.startfile(path)
 
+    def _open_organizer(self) -> None:
+        Organizer(self)
+
     def _set_running(self, running: bool) -> None:
+        self.organize_btn.configure(state="disabled" if running else "normal")   # don't rename files in use
         self.start_btn.configure(state="disabled" if running else "normal")
         self.stop_btn.configure(state="normal" if running else "disabled")
         self.link_entry.configure(state="disabled" if running else "normal")
@@ -662,6 +669,177 @@ class FailedDialog(tk.Toplevel):
                 "ytmusic": "https://music.youtube.com/search?q="}[site]
         for i in self._selected()[:10]:  # don't open dozens of tabs by accident
             webbrowser.open(base + quote_plus(self.searches[i]))
+
+
+class Organizer(tk.Toplevel):
+    """Order the songs of some folders by the date they were added and name them by title only."""
+
+    def __init__(self, app: "App") -> None:
+        super().__init__(app)
+        self.title("Organize songs")
+        self.configure(bg=BG)
+        self.geometry(f"1000x620+{app.winfo_rootx() + 40}+{app.winfo_rooty() + 20}")
+        self.minsize(700, 460)
+        self.transient(app)
+        self.grab_set()
+
+        self.folders: list[str] = []
+        self.songs: list[organizer.Song] = []
+        self.changes: list[tuple[str, str]] = []   # (old path, new path) shown in the preview
+        self.undo_pairs: list[tuple[str, str]] = []
+        self.scan_id = 0                           # only the newest scan's result is shown
+        self.sub_var = tk.BooleanVar(value=True)
+        self.number_var = tk.BooleanVar(value=True)
+
+        f = ttk.Frame(self, padding=20)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text="Organize songs", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(f, text="Sorts the songs of each folder by the date and time they were added, oldest first, and "
+                          "renames them to their title, without the artist.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(4, 10))
+
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        self.folder_list = tk.Listbox(row, height=4, bg=PANEL, fg=FG, selectbackground="#333", selectforeground=FG,
+                                      borderwidth=0, highlightthickness=0, font=("Segoe UI", 10),
+                                      selectmode="extended")
+        self.folder_list.pack(side="left", fill="both", expand=True)
+        side = ttk.Frame(row)
+        side.pack(side="left", padx=(8, 0), anchor="n")
+        self.add_btn = ttk.Button(side, text="Add folder…", command=self._add)
+        self.add_btn.pack(fill="x")
+        self.remove_btn = ttk.Button(side, text="Remove", command=self._remove)
+        self.remove_btn.pack(fill="x", pady=(6, 0))
+
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(8, 8))
+        ttk.Checkbutton(row, text="Include subfolders", variable=self.sub_var, style="Opt.TCheckbutton",
+                        command=self._scan).pack(side="left")
+        ttk.Checkbutton(row, text="Number in front of the title (keeps the order in the folder)",
+                        variable=self.number_var, style="Opt.TCheckbutton",
+                        command=self._preview).pack(side="left", padx=(20, 0))
+
+        buttons = ttk.Frame(f)
+        buttons.pack(side="bottom", fill="x", pady=(12, 0))
+        self.apply_btn = ttk.Button(buttons, text="Rename", style="Accent.TButton", command=self._apply)
+        self.apply_btn.pack(side="left")
+        self.undo_btn = ttk.Button(buttons, text="Undo", command=self._undo, state="disabled")
+        self.undo_btn.pack(side="left", padx=8)
+        ttk.Button(buttons, text="Close", command=self.destroy).pack(side="right")
+        self.msg = ttk.Label(buttons, style="Muted.TLabel")
+        self.msg.pack(side="left", padx=8)
+
+        box = ttk.Frame(f)
+        box.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(box, columns=("added", "old", "new", "folder"), show="headings",
+                                 selectmode="browse")
+        for col, text, width, stretch in (("added", "Added", 140, False), ("old", "Name now", 320, True),
+                                          ("new", "New name", 300, True), ("folder", "Folder", 160, True)):
+            self.tree.heading(col, text=text, anchor="w")
+            self.tree.column(col, width=width, stretch=stretch, anchor="w")
+        self.tree.tag_configure("same", foreground=MUTED)
+        scroll = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+
+        self.bind("<Escape>", lambda _: self.destroy())
+        if app.out_dir and os.path.isdir(app.out_dir):   # what was just downloaded
+            self._add_folder(app.out_dir)
+        self._scan()
+
+    def _add_folder(self, folder: str) -> None:
+        folder = os.path.normpath(folder)
+        if folder not in self.folders:
+            self.folders.append(folder)
+            self.folder_list.insert("end", folder)
+
+    def _add(self) -> None:
+        start = self.folders[-1] if self.folders else self.master.folder_var.get()
+        folder = filedialog.askdirectory(parent=self, title="Choose a folder with songs", initialdir=start)
+        if folder:
+            self._add_folder(folder)
+            self._scan()
+
+    def _remove(self) -> None:
+        for i in reversed(self.folder_list.curselection()):
+            self.folder_list.delete(i)
+            del self.folders[i]
+        self._scan()
+
+    def _scan(self, note: str = "") -> None:
+        """Read the songs in a thread (big folders take a while), then show the preview."""
+        self.scan_id += 1
+        scan_id = self.scan_id
+        self.songs = []
+        self._preview()
+        if not self.folders:
+            self.msg.configure(text=note or "Add a folder to start.")
+            return
+        self.msg.configure(text="Reading the songs…")
+        folders, sub, result = list(self.folders), self.sub_var.get(), {}
+
+        def work() -> None:
+            try:
+                result["songs"] = organizer.scan(folders, sub)
+            except Exception as e:
+                result["error"] = str(e) or type(e).__name__
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+
+        def check() -> None:
+            if not self.winfo_exists() or scan_id != self.scan_id:
+                return
+            if thread.is_alive():
+                self.after(100, check)
+                return
+            if "error" in result:
+                self.msg.configure(text=f"Could not read the songs: {result['error']}")
+                return
+            self.songs = result["songs"]
+            self._preview(note)
+
+        check()
+
+    def _preview(self, note: str = "") -> None:
+        self.tree.delete(*self.tree.get_children())
+        self.changes = []
+        try:
+            planned = organizer.plan(self.songs, self.number_var.get())
+        except OSError as e:   # a folder was deleted or unplugged after it was read
+            planned = []
+            note = f"Could not read the folder: {e.strerror or e}"
+        for song, new in planned:
+            added = time.strftime("%d/%m/%Y %H:%M:%S", time.localtime(song.added))
+            same = new == song.name
+            self.tree.insert("", "end", values=(added, song.name, "No change" if same else new,
+                                                os.path.basename(song.folder)), tags=("same",) if same else ())
+            if not same:
+                self.changes.append((song.path, os.path.join(song.folder, new)))
+        self.apply_btn.configure(state="normal" if self.changes else "disabled")
+        self.msg.configure(text=note or f"{len(planned)} songs, {len(self.changes)} to rename")
+
+    def _apply(self) -> None:
+        done, errors = organizer.rename_all(self.changes)
+        if done:
+            self.undo_pairs = done
+            self.undo_btn.configure(state="normal")
+        self._finish(f"✓ {len(done)} songs renamed", errors)
+
+    def _undo(self) -> None:
+        pairs = [(new, old) for old, new in reversed(self.undo_pairs)]
+        done, errors = organizer.rename_all(pairs)
+        undone = {new for new, _ in done}
+        self.undo_pairs = [(old, new) for old, new in self.undo_pairs if new not in undone]
+        self.undo_btn.configure(state="normal" if self.undo_pairs else "disabled")
+        self._finish(f"✓ {len(done)} songs have their old name again", errors)
+
+    def _finish(self, note: str, errors: list[str]) -> None:
+        self._scan(note + (f", {len(errors)} failed" if errors else ""))
+        if errors:
+            more = f"\n… and {len(errors) - 10} more" if len(errors) > 10 else ""
+            messagebox.showwarning("Some songs were not renamed", "\n".join(errors[:10]) + more, parent=self)
 
 
 class ApiSettings(tk.Toplevel):

@@ -13,7 +13,7 @@ there is no good match) and downloads the best audio match with yt-dlp, converti
 it to mp3 (or another format) with ffmpeg and tagging it with metadata.
 
 Requirements:
-    pip install yt-dlp ytmusicapi requests spotipy
+    pip install yt-dlp ytmusicapi requests spotipy mutagen
     ffmpeg on PATH
 
 Usage:

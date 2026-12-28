@@ -1,0 +1,5 @@
+librosa
+pyloudnorm
+soundfile
+mutagen
+numpy

@@ -41,29 +41,29 @@ def find_tempo(y, sr):
     if onsets.max() < 1e-3:
         return None, None
 
-    # librosa's estimate is only accurate to a few percent...
-    rough = float(np.atleast_1d(librosa.feature.tempo(
-        onset_envelope=onsets, sr=sr, hop_length=HOP))[0])
-
-    # ...so test finely spaced tempos around it, and keep the one whose pulse
-    # lines up best with the onsets across 30-second sections.
-    tempos = np.arange(rough * 0.95, rough * 1.05, 0.02)
+    # Test every tempo from 55 to 210 BPM. At the right one, the onsets line up
+    # with the beat and with its halves and quarters. Looking at the whole grid
+    # matters for off-beat rhythms, where the gaps between hits are misleading.
+    tempos = np.arange(550, 2101) / 10
     size = min(len(onsets), int(30 * sr / HOP))
-    sections = []
+    times = np.arange(size) * HOP / sr
+    pulses = [np.exp(-2j * np.pi * np.outer(tempos * multiple / 60, times))
+              for multiple in (1, 2, 4)]
+    sections = []       # one row of scores per 30 seconds
     for start in range(0, len(onsets) - size + 1, size):
         part = onsets[start:start + size]
         part = part - part.mean()
-        times = np.arange(size) * HOP / sr
-        score = np.zeros(len(tempos))
-        for multiple in (1, 2, 4):
-            angles = 2j * np.pi * multiple * np.outer(tempos / 60, times)
-            score += np.abs(np.exp(-angles) @ part)
-        sections.append(score)
+        sections.append(sum(np.abs(pulse @ part) for pulse in pulses))
+    sections = np.array(sections)
 
-    bpm = float(tempos[np.argmax(np.sum(sections, axis=0))])
-    each = np.array([tempos[np.argmax(s)] for s in sections])
+    # Half and double tempo score alike, so favour the usual range around 115.
+    usual = np.exp(-0.5 * (np.log2(tempos / 115) / 0.7) ** 2)
+    bpm = float(tempos[np.argmax(sections.sum(axis=0) * usual)])
+
     steady = None
-    if len(each) >= 3:
+    if len(sections) >= 3:
+        near = np.abs(tempos - bpm) < bpm * 0.05
+        each = tempos[near][np.argmax(sections[:, near], axis=1)]
         steady = bool(np.median(np.abs(each - bpm)) < bpm * 0.005)
     return bpm, steady
 

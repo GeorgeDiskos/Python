@@ -778,6 +778,23 @@ def is_youtube_link(link: str) -> bool:
     return host in ("youtu.be", "youtube.com", "music.youtube.com") or host.endswith(".youtube.com")
 
 
+def link_source(link: str) -> str | None:
+    """Where a link belongs: 'spotify', 'youtube' or 'other'. None if it isn't a link at all."""
+    try:
+        if is_spotify_link(link):
+            return "spotify"
+        if is_youtube_link(link):
+            return "youtube"
+        return "other" if "." in link_host(link).strip(".") else None
+    except ValueError:   # e.g. "http://[abc"
+        return None
+
+
+def is_single_video(link: str) -> bool:
+    """True for a YouTube link that is surely one video (its &list=... is ignored, see get_media)."""
+    return is_youtube_link(link) and (link_host(link) == "youtu.be" or "watch?v=" in link or "/shorts/" in link)
+
+
 @dataclass
 class MediaItem:
     """One video or song from a YouTube (or other site) link."""
@@ -858,12 +875,19 @@ def download_media(item: MediaItem, out_dir: str, kind: str, fmt: str, quality: 
     return f"ok ({fmt})"
 
 
-def save_failed(out_dir: str, failed: list[tuple]) -> str | None:
+def failed_path(out_dir: str, playlist: str = "") -> str:
+    """The file that lists what wasn't downloaded; with a playlist name, a file of its own."""
+    name = INVALID_CHARS.sub("_", playlist).strip(" .")[:100].strip(" .")
+    base, ext = os.path.splitext(FAILED_FILE)
+    return os.path.join(out_dir, f"{base} - {name}{ext}" if name else FAILED_FILE)
+
+
+def save_failed(out_dir: str, failed: list[tuple], playlist: str = "") -> str | None:
     """
     Write what wasn't downloaded to not_downloaded.txt, one item per line ('Artist - Title' for
     Spotify songs, the link for anything else), ready to paste. Returns the file's path.
     """
-    path = os.path.join(out_dir, FAILED_FILE)
+    path = failed_path(out_dir, playlist)
     old = os.path.join(out_dir, _OLD_FAILED_FILE)
     if os.path.exists(old):
         os.remove(old)

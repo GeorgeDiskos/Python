@@ -49,6 +49,9 @@ from dataclasses import dataclass
 import requests
 import yt_dlp
 
+import finder
+from i18n import tr
+
 LINK_RE = re.compile(r"(playlist|album|track)[/:]([A-Za-z0-9]{22})")
 INVALID_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
@@ -129,7 +132,7 @@ def login(client_id: str, client_secret: str) -> str:
     redirect back to 127.0.0.1:8888 and saves the login. Returns the user's name.
     """
     me = user_client(client_id, client_secret).current_user()
-    name = me.get("display_name") or me.get("id") or "your account"
+    name = me.get("display_name") or me.get("id") or tr("your account")
     save_config({**load_config(), "user_name": name})
     return name
 
@@ -152,7 +155,7 @@ def test_credentials(client_id: str, client_secret: str) -> str | None:
     except Exception as e:
         msg = str(e)
         if "invalid_client" in msg:
-            return "Spotify rejected these keys. Check the Client ID and Client Secret."
+            return tr("Spotify rejected these keys. Check the Client ID and Client Secret.")
         return msg.splitlines()[0][:200]
 
 
@@ -222,21 +225,21 @@ def _read_youtube_cookies(login_: dict):
         except Exception as e:
             text = _error_text(e)
             if "could not copy" in text.lower() or "permission" in text.lower() or "being used" in text.lower():
-                raise DownloaderError(f"{BROWSERS[browser]} is open and has locked its cookies. Close it "
-                                      "completely (also from the taskbar tray) and try again.") from e
+                raise DownloaderError(tr("{0} is open and has locked its cookies. Close it completely (also from the taskbar "
+                                         "tray) and try again.", BROWSERS[browser])) from e
             if "could not find" in text.lower():
-                raise DownloaderError(f"{BROWSERS[browser]} doesn't seem to be installed for this user.") from e
-            raise DownloaderError(f"Could not read the cookies of {BROWSERS[browser]}: {text}") from e
+                raise DownloaderError(tr("{0} doesn't seem to be installed for this user.", BROWSERS[browser])) from e
+            raise DownloaderError(tr("Could not read the cookies of {0}: {1}", BROWSERS[browser], text)) from e
     else:
         path = login_.get("file") or ""
         if not os.path.isfile(path):
-            raise DownloaderError("The cookies.txt file was not found.")
+            raise DownloaderError(tr("The cookies.txt file was not found."))
         jar = YoutubeDLCookieJar(path)
         try:
             jar.load(ignore_discard=True, ignore_expires=True)
         except Exception as e:
-            raise DownloaderError("This isn't a cookies.txt file (Netscape format). Export it again "
-                                  "with the \u201cGet cookies.txt LOCALLY\u201d extension.") from e
+            raise DownloaderError(tr("This isn't a cookies.txt file (Netscape format). Export it again "
+                                  "with the \u201cGet cookies.txt LOCALLY\u201d extension.")) from e
 
     keep = YoutubeDLCookieJar(YT_COOKIES_PATH)
     for c in jar:
@@ -253,17 +256,16 @@ def save_youtube_login(login_: dict) -> None:
     """
     jar, found = _read_youtube_cookies(login_)
     if not found:
-        where = BROWSERS.get(login_.get("browser"), "this file")
+        where = BROWSERS.get(login_.get("browser"), tr("this file"))
         hint = ""
         if login_.get("browser") and login_["browser"] != "firefox":
-            hint = (f" On Windows, {where} encrypts its cookies in a way that can't be read from "
-                    "outside the browser, so this often fails even when you are logged in. "
-                    "Use a cookies.txt file instead (or Firefox).")
+            hint = (tr(" On Windows, {0} encrypts its cookies in a way that can't be read from outside the "
+                       "browser, so this often fails even when you are logged in. Use a cookies.txt file "
+                       "instead (or Firefox).", where))
         if login_.get("browser"):
-            raise DownloaderError(f"No YouTube login was found in {where}. Log in at youtube.com there "
-                                  f"first.{hint}")
-        raise DownloaderError("No YouTube login was found in this file. Export it while you are logged in "
-                              "at youtube.com.")
+            raise DownloaderError(tr("No YouTube login was found in {0}. Log in at youtube.com there first.{1}", where, hint))
+        raise DownloaderError(tr("No YouTube login was found in this file. Export it while you are logged in "
+                              "at youtube.com."))
     os.makedirs(CONFIG_DIR, exist_ok=True)
     jar.save(ignore_discard=True, ignore_expires=True)
     save_config({**load_config(), "youtube": login_})
@@ -280,11 +282,11 @@ def refresh_youtube_login() -> str | None:
     try:
         jar, found = _read_youtube_cookies(login_)
     except DownloaderError as e:
-        return f"Using the YouTube login saved earlier: {e}"
+        return tr("Using the YouTube login saved earlier: {0}", e)
     if found:
         jar.save(ignore_discard=True, ignore_expires=True)
         return None
-    return f"You seem to be logged out of YouTube in {BROWSERS[login_['browser']]}; using the login saved earlier."
+    return tr("You seem to be logged out of YouTube in {0}; using the login saved earlier.", BROWSERS[login_['browser']])
 
 
 def youtube_logout() -> None:
@@ -336,7 +338,7 @@ class Track:
 def parse_link(link: str) -> tuple[str, str]:
     m = LINK_RE.search(link)
     if not m:
-        raise DownloaderError(f"Not a valid Spotify playlist/album/track link: {link}")
+        raise DownloaderError(tr("Not a valid Spotify playlist/album/track link: {0}", link))
     return m.group(1), m.group(2)
 
 
@@ -382,7 +384,7 @@ def fetch_with_embed(kind: str, sid: str) -> tuple[str, list[Track]]:
     html = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=20).text
     m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.S)
     if not m:
-        raise DownloaderError("Could not read the Spotify page. Is the playlist public?")
+        raise DownloaderError(tr("Could not read the Spotify page. Is the playlist public?"))
     entity = json.loads(m.group(1))["props"]["pageProps"]["state"]["data"]["entity"]
 
     if kind == "track":
@@ -406,14 +408,14 @@ def _api_problem(e: Exception) -> str:
     """Explain why the Spotify API refused, in plain words."""
     status = getattr(e, "http_status", None)
     if status == 403:
-        return ("Spotify only lets apps read every song of playlists you own or collaborate on. "
-                "Tip: in Spotify select all songs (Ctrl+A) → Add to playlist → New playlist, and use that link.")
+        return (tr("Spotify only lets apps read every song of playlists you own or collaborate on. "
+                "Tip: in Spotify select all songs (Ctrl+A) → Add to playlist → New playlist, and use that link."))
     if status == 404:
-        return ("Spotify's API doesn't show this playlist (playlists made by Spotify are blocked). "
-                "Tip: copy its songs into a playlist of your own and use that link.")
+        return (tr("Spotify's API doesn't show this playlist (playlists made by Spotify are blocked). "
+                "Tip: copy its songs into a playlist of your own and use that link."))
     if status == 401:
-        return "Your Spotify login has expired. Log in again (Spotify API… button)."
-    return f"Spotify API error: {str(e).splitlines()[0][:150]}"
+        return tr("Your Spotify login has expired. Log in again in the Settings.")
+    return tr("Spotify API error: {0}", str(e).splitlines()[0][:150])
 
 
 def get_tracks(link: str, log=print, warn=None) -> tuple[str, list[Track]]:
@@ -429,7 +431,7 @@ def get_tracks(link: str, log=print, warn=None) -> tuple[str, list[Track]]:
     creds = get_credentials()
 
     if creds and is_logged_in():
-        log("Reading the songs with your Spotify login…")
+        log(tr("Reading the songs with your Spotify login…"))
         try:
             return fetch_with_api(kind, sid, user_client(*creds))
         except Exception as e:
@@ -440,14 +442,14 @@ def get_tracks(link: str, log=print, warn=None) -> tuple[str, list[Track]]:
         except Exception as e:
             why = _api_problem(e)
     elif creds:
-        why = "Log in with Spotify (Spotify API… button) to read every song of your own playlists."
+        why = tr("Log in to Spotify in the Settings to read every song of your own playlists.")
     else:
-        why = "Add Spotify API keys and log in (Spotify API… button) to read every song of your own playlists."
+        why = tr("Add Spotify API keys in the Settings and log in to read every song of your own playlists.")
 
-    log("Reading the songs from the public Spotify page…")
+    log(tr("Reading the songs from the public Spotify page…"))
     name, tracks = fetch_with_embed(kind, sid)
     if kind != "track" and len(tracks) >= EMBED_LIMIT:
-        warn(f"Only the first {EMBED_LIMIT} songs could be read. {why}")
+        warn(tr("Only the first {0} songs could be read. {1}", EMBED_LIMIT, why))
     return name, tracks
 
 
@@ -629,8 +631,8 @@ def _progress_hooks(progress) -> dict:
                 state.update(offset=0.0, share=1.0, part="")
 
         if d.get("status") == "finished":
-            progress(state["offset"] + state["share"], "Downloaded" if state["part"] != "video"
-                     else "Downloading the audio…")
+            progress(state["offset"] + state["share"], tr("Downloaded") if state["part"] != "video"
+                     else tr("Downloading the audio…"))
             return
         if d.get("status") != "downloading":
             return
@@ -654,17 +656,17 @@ def _progress_hooks(progress) -> dict:
         else:
             whole = None
         if state["part"]:
-            bits.append(state["part"])
-        bits.append(f"{_size(done)} of {_size(total)}" if total else _size(done))
+            bits.append(tr(state["part"]))
+        bits.append(tr("{0} of {1}", _size(done), _size(total)) if total else _size(done))
         if d.get("speed"):
             bits.append(f"{_size(d['speed'])}/s")
         if d.get("eta") is not None and frac is not None:
-            bits.append(f"{_duration(d['eta'])} left")
+            bits.append(tr("{0} left", _duration(d['eta'])))
         progress(whole, " · ".join(bits))
 
     def pp_hook(d: dict) -> None:
         if d.get("status") == "started" and d.get("postprocessor") in PP_TEXT:
-            progress(1.0, PP_TEXT[d["postprocessor"]])
+            progress(1.0, tr(PP_TEXT[d["postprocessor"]]))
 
     return {"progress_hooks": [hook], "postprocessor_hooks": [pp_hook]}
 
@@ -675,7 +677,7 @@ def _ydl_opts(out_dir: str, filename: str, kind: str, fmt: str, quality: str, pr
     progress(fraction, text), if given, is told how far the download is.
     """
     opts = {
-        "outtmpl": os.path.join(out_dir, f"{filename}.%(ext)s"),
+        "outtmpl": os.path.join(out_dir, filename).replace("%", "%%") + ".%(ext)s",
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
@@ -737,7 +739,7 @@ def download_track(track: Track, out_dir: str, fmt: str, quality: str,
         try:
             candidates = good_matches(track, source)
         except Exception as e:
-            last_error = f"{SOURCES[source]} search failed: {_error_text(e)}"
+            last_error = tr("{0} search failed: {1}", SOURCES[source], _error_text(e))
             log(f"    {last_error}")
             continue
         for c in candidates[:3]:
@@ -748,8 +750,8 @@ def download_track(track: Track, out_dir: str, fmt: str, quality: str,
             except Exception as e:
                 last_error = _error_text(e)
         if n + 1 < len(order):
-            why = "download failed" if candidates else "no exact match"
-            log(f"    {why} on {SOURCES[source]}, trying {SOURCES[order[n + 1]]}")
+            why = tr("download failed") if candidates else tr("no exact match")
+            log(tr("    {0} on {1}, trying {2}", why, SOURCES[source], SOURCES[order[n + 1]]))
     if last_error:
         return f"error: {last_error}"
     return "not found (no exact match on YouTube Music or YouTube)"
@@ -801,6 +803,7 @@ class MediaItem:
     title: str
     url: str
     uploader: str = ""
+    referer: str = ""   # page it was found on, for files that yt-dlp didn't find itself
 
     @property
     def artist(self) -> str:   # shown in the same column as a Spotify artist
@@ -821,6 +824,39 @@ class MediaItem:
     search_text = label
 
 
+def _fix_newgrounds() -> None:
+    """
+    Newgrounds changed the player of its songs and yt-dlp (2026.12.12) doesn't find the file any more:
+    "No video formats found". When its own search finds nothing, look where the file is now. Does no
+    harm once yt-dlp is fixed.
+    """
+    try:
+        from yt_dlp.extractor.newgrounds import NewgroundsIE
+
+        search, extract = NewgroundsIE._search_regex, NewgroundsIE._real_extract
+    except (ImportError, AttributeError):   # a later yt-dlp that works differently
+        return
+
+    def _search_regex(self, pattern, string, name, *args, **kwargs):
+        found = search(self, pattern, string, name, *args, **kwargs)
+        if not found and name == "media url":
+            m = re.search(r"""NgAudioPlayer\.fromListenPage\(\{[^{}]*?['"]url['"]\s*:\s*("[^"]+")""", string)
+            found = m.group(1) if m else found
+        return found
+
+    def _real_extract(self, url):
+        info = extract(self, url)
+        if "/audio/listen/" in url:
+            for f in info.get("formats") or []:
+                f["vcodec"] = "none"   # a song, not a video
+        return info
+
+    NewgroundsIE._search_regex, NewgroundsIE._real_extract = _search_regex, _real_extract
+
+
+_fix_newgrounds()
+
+
 def _entry_url(entry: dict) -> str:
     url = entry.get("webpage_url") or entry.get("url") or ""
     if url and "://" not in url and entry.get("id") and str(entry.get("ie_key", "")).startswith("Youtube"):
@@ -835,16 +871,16 @@ def get_media(link: str, log=print) -> tuple[str, list[MediaItem], bool]:
     """
     if "://" not in link:
         link = f"https://{link}"
-    log("Reading the link…")
+    log(tr("Reading the link…"))
     opts = {"quiet": True, "no_warnings": True, "no_color": True,
             "extract_flat": "in_playlist", "noplaylist": True, **_cookie_opts()}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(link, download=False)
     except Exception as e:
-        raise DownloaderError(f"Could not read this link:\n{_error_text(e)}") from e
+        return _search_page(link, _error_text(e), log)
     if not info:
-        raise DownloaderError("Nothing to download was found at this link.")
+        return _search_page(link, "", log)
 
     if info.get("_type") == "playlist" or info.get("entries") is not None:
         items = []
@@ -853,13 +889,42 @@ def get_media(link: str, log=print) -> tuple[str, list[MediaItem], bool]:
             if url:
                 items.append(MediaItem(e.get("title") or e.get("id") or url, url,
                                        e.get("channel") or e.get("uploader") or ""))
-        return info.get("title") or "Playlist", items, True
+        if len({item.url for item in items}) < len(items) and info.get("extractor_key") in ("Generic", "HTML5MediaEmbed"):
+            # A page with several players: yt-dlp gives the address of the page for all of them, and
+            # downloading that would bring the first one every time. Use the files themselves.
+            try:
+                return _search_page(link, "", log)
+            except DownloaderError:
+                items = []
+                for e in info["entries"]:
+                    url = next((f["url"] for f in reversed(e.get("formats") or []) if f.get("url")), "")
+                    if url:
+                        items.append(MediaItem(e.get("title") or url, url, referer=link))
+        return (info.get("title") or "Playlist", items, True) if items else _search_page(link, "", log)
 
     if info.get("is_live"):
-        raise DownloaderError("This is a live stream. It can be downloaded once it has ended.")
+        raise DownloaderError(tr("This is a live stream. It can be downloaded once it has ended."))
     item = MediaItem(info.get("title") or info.get("id") or "download", info.get("webpage_url") or link,
                      info.get("channel") or info.get("uploader") or info.get("extractor_key") or "")
     return item.title, [item], False
+
+
+def _search_page(link: str, problem: str, log=print) -> tuple[str, list[MediaItem], bool]:
+    """get_media() for a page that yt-dlp can't read (problem: why): look for the files ourselves."""
+    message = tr("Could not read this link:\n"
+                 "{0}", problem) if problem else tr("Nothing to download was found at this link.")
+    if is_youtube_link(link) or "DRM" in problem:   # nothing more to find
+        raise DownloaderError(message)
+    try:
+        title, found = finder.find_media(link, log)
+    except requests.RequestException:   # the page doesn't open either
+        raise DownloaderError(message) from None
+    if not found:
+        raise DownloaderError(tr("{0}\n\n"
+                                 "The page was also searched for audio and video files, but none were found. They may "
+                                 "only appear after pressing Play or logging in, or be protected.", message))
+    items = [MediaItem(f.title, f.url, f.info, f.referer) for f in found]
+    return title, items, len(items) > 1
 
 
 def download_media(item: MediaItem, out_dir: str, kind: str, fmt: str, quality: str, log=print,
@@ -867,8 +932,11 @@ def download_media(item: MediaItem, out_dir: str, kind: str, fmt: str, quality: 
     """kind is 'audio' or 'video'. Returns 'ok (...)', 'skipped (already exists)' or 'error: ...'."""
     if os.path.exists(os.path.join(out_dir, f"{item.filename}.{fmt}")):
         return "skipped (already exists)"
+    opts = _ydl_opts(out_dir, item.filename, kind, fmt, quality, progress)
+    if item.referer:
+        opts["http_headers"] = {"Referer": item.referer}
     try:
-        with yt_dlp.YoutubeDL(_ydl_opts(out_dir, item.filename, kind, fmt, quality, progress)) as ydl:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([item.url])
     except Exception as e:
         return f"error: {_error_text(e)}"

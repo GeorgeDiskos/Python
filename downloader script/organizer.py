@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass
 
 from dowloader import INVALID_CHARS, _simplify
+from i18n import tr
 
 AUDIO_EXTS = {".mp3", ".m4a", ".opus", ".flac", ".wav", ".ogg", ".aac", ".wma"}
 
@@ -140,7 +141,7 @@ def rename_all(pairs: list[tuple[str, str]]) -> tuple[list[tuple[str, str]], lis
     for old, new in pairs:
         try:
             if os.path.exists(new) and not os.path.samefile(old, new):
-                raise FileExistsError(0, "a file with the new name already exists")
+                raise FileExistsError(0, tr("a file with the new name already exists"))
             os.rename(old, new)
             done.append((old, new))
         except OSError as e:

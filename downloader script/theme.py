@@ -11,6 +11,8 @@ import tkinter as tk
 import zlib
 from tkinter import ttk
 
+from i18n import tr
+
 BG = "#1b1c20"         # window
 PANEL = "#23252b"      # tables, text fields
 CONTROL = "#2e3139"    # buttons, table headings
@@ -82,6 +84,65 @@ def _dark_title_bar(window: tk.Misc) -> None:
             dwm.DwmSetWindowAttribute(hwnd, attribute, ctypes.byref(ctypes.c_int(value)), 4)
     except (OSError, AttributeError):   # older Windows: keeps the normal bar
         pass
+
+
+def call_attention(window: tk.Misc) -> None:
+    """Flash the taskbar button until the window is opened, if the user is in another program."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Info(ctypes.Structure):
+            _fields_ = [("size", wintypes.UINT), ("window", wintypes.HWND), ("flags", wintypes.DWORD),
+                        ("count", wintypes.UINT), ("timeout", wintypes.DWORD)]
+
+        user32 = ctypes.windll.user32
+        pid = wintypes.DWORD()
+        user32.GetForegroundWindow.restype = user32.GetParent.restype = ctypes.c_void_p
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(user32.GetForegroundWindow()), ctypes.byref(pid))
+        if pid.value == ctypes.windll.kernel32.GetCurrentProcessId():
+            return
+        hwnd = user32.GetParent(ctypes.c_void_p(window.winfo_id()))
+        user32.FlashWindowEx(ctypes.byref(Info(ctypes.sizeof(Info), hwnd, 3 | 12, 0, 0)))
+    except (OSError, AttributeError):
+        pass
+
+
+def fix_text_fields(root: tk.Tk) -> None:
+    """
+    Ctrl+C / X / V / A with any keyboard language (Tk only knows the Latin letters, so they do nothing
+    with a Greek keyboard), and a right-click menu.
+    """
+    events = {67: "<<Copy>>", 88: "<<Cut>>", 86: "<<Paste>>", 65: "<<SelectAll>>"}   # the keys C X V A of Windows
+
+    def select_all(e: tk.Event) -> str:
+        e.widget.selection_range(0, "end")
+        e.widget.icursor("end")
+        return "break"
+
+    def control_key(e: tk.Event) -> None:
+        # only reached when Tk didn't recognise the letter; Alt is down for AltGr characters
+        if sys.platform == "win32" and not e.state & 0x20000 and e.keycode in events:
+            e.widget.event_generate(events[e.keycode])
+
+    def menu(e: tk.Event) -> None:
+        field = e.widget
+        if field.instate(["disabled"]):
+            return
+        field.focus_set()
+        m = tk.Menu(field, tearoff=False, bg=PANEL, fg=FG, activebackground=HOVER, activeforeground=FG)
+        selected = "normal" if field.selection_present() else "disabled"
+        for text, event, state in ((tr("Cut"), "<<Cut>>", selected), (tr("Copy"), "<<Copy>>", selected),
+                                   (tr("Paste"), "<<Paste>>", "normal"), (tr("Select all"), "<<SelectAll>>", "normal")):
+            m.add_command(label=text, state=state, command=lambda event=event: field.event_generate(event))
+        m.tk_popup(e.x_root, e.y_root)
+
+    root.bind_class("TEntry", "<<SelectAll>>", select_all)
+    root.bind_class("TEntry", "<Control-a>", select_all)
+    root.bind_class("TEntry", "<Control-KeyPress>", control_key)
+    root.bind_class("TEntry", "<Button-3>", menu)
 
 
 def apply(root: tk.Tk) -> None:

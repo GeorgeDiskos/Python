@@ -39,16 +39,21 @@ where permitted in your country).
 """
 
 import argparse
+import gc
 import json
 import os
 import re
 import shutil
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 
 import requests
+import urllib3
 import yt_dlp
 
+import files
 import finder
 from i18n import tr
 
@@ -79,8 +84,10 @@ def load_config() -> dict:
 
 def save_config(cfg: dict) -> None:
     os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+    new = CONFIG_PATH + ".new"   # replaced in one step: a crash in the middle can't lose the settings
+    with open(new, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
+    os.replace(new, CONFIG_PATH)
 
 
 def get_credentials() -> tuple[str, str] | None:
@@ -135,6 +142,14 @@ def login(client_id: str, client_secret: str) -> str:
     name = me.get("display_name") or me.get("id") or tr("your account")
     save_config({**load_config(), "user_name": name})
     return name
+
+
+def cancel_login() -> None:
+    """End a login() that still waits for the browser."""
+    try:
+        requests.get(REDIRECT_URI, params={"error": "cancelled"}, timeout=5)
+    except requests.RequestException:
+        pass
 
 
 def logout() -> None:
@@ -305,6 +320,8 @@ def _cookie_opts() -> dict:
 def is_bot_block(text: str) -> bool:
     """YouTube's 'Sign in to confirm you're not a bot' (it blocks a computer for a while)."""
     t = text.lower()
+    if "confirm your age" in t:   # an age limit of this one video
+        return False
     return "not a bot" in t or "sign in to confirm" in t or "http error 429" in t
 
 
@@ -314,6 +331,7 @@ class Track:
     artists: list[str]
     duration_ms: int = 0
     album: str = ""
+    path: str = ""   # where it was saved, or already was
 
     @property
     def artist(self) -> str:
@@ -577,6 +595,7 @@ def _error_text(e: Exception) -> str:
 # --------------------------------------------------------------------------- #
 AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac", "wav"]
 AUDIO_QUALITIES = ["128", "192", "256", "320"]          # kbps, for the lossy formats
+FILE_ATTEMPTS = 4   # a download that is interrupted goes on from where it was
 VIDEO_FORMATS = ["mp4", "mkv", "webm"]
 VIDEO_QUALITIES = ["best", "2160", "1440", "1080", "720", "480", "360"]   # max height in pixels
 
@@ -613,7 +632,6 @@ def _progress_hooks(progress) -> dict:
     """
     if not progress:
         return {}
-    import time
 
     state = {"last": 0.0, "file": None, "offset": 0.0, "share": 1.0, "part": ""}
 
@@ -683,6 +701,7 @@ def _ydl_opts(out_dir: str, filename: str, kind: str, fmt: str, quality: str, pr
         "noprogress": True,
         "no_color": True,
         "noplaylist": True,   # a 'watch?v=...&list=...' link means that one video
+        "playlist_items": "1",   # one item is one file, whatever its link turns out to be
         **_cookie_opts(),
         **_progress_hooks(progress),
     }
@@ -714,28 +733,89 @@ def _ydl_opts(out_dir: str, filename: str, kind: str, fmt: str, quality: str, pr
     return opts
 
 
+TEMP_PREFIX = ".media-downloader-"
+
+
+def _remove_folder(path: str) -> None:
+    for _ in range(10):
+        gc.collect()   # a download that was stopped can still hold its file open
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            return
+        time.sleep(0.2)
+
+
+def _remove_old_folders(out_dir: str) -> None:
+    """Temporary folders left behind when the app was killed in the middle of a download."""
+    with os.scandir(out_dir) as entries:
+        for e in entries:
+            if e.name.startswith(TEMP_PREFIX) and e.is_dir() and time.time() - e.stat().st_mtime > 86400:
+                shutil.rmtree(e.path, ignore_errors=True)
+
+
+def _save(url: str, target: str, kind: str, fmt: str, quality: str, progress=None, stop=lambda: False,
+          extra: dict | None = None) -> str:
+    """
+    Download with yt-dlp and save as the file target. Returns 'ok', 'error: ...' or 'stopped'.
+    Everything is done in a temporary folder next to it: yt-dlp would take a file with the same name
+    (the video of a song that is now saved as audio) for its own download, convert it and delete it.
+    """
+    def check(_: dict) -> None:
+        if stop():
+            raise yt_dlp.utils.DownloadCancelled()
+
+    out_dir = os.path.dirname(target)
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        _remove_old_folders(out_dir)
+        temp = tempfile.mkdtemp(prefix=TEMP_PREFIX, dir=out_dir)
+    except OSError as e:
+        return f"error: {e.strerror or e}"
+    try:
+        opts = {**_ydl_opts(temp, "media", kind, fmt, quality, progress), **(extra or {})}
+        for hooks in ("progress_hooks", "postprocessor_hooks"):
+            opts[hooks] = [check, *opts.get(hooks, [])]
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            done = os.path.join(temp, f"media.{fmt}")
+            if not os.path.exists(done):
+                return "error: " + tr("The site didn't give a file that can be saved as {0}.", fmt)
+            os.replace(done, target)
+            return "ok"
+        except yt_dlp.utils.DownloadCancelled:
+            return "stopped"
+        except OSError as e:
+            return f"error: {e.strerror or e}"
+        except Exception as e:
+            return "stopped" if stop() else f"error: {_error_text(e)}"
+    finally:
+        _remove_folder(temp)
+
+
 def download_track(track: Track, out_dir: str, fmt: str, quality: str,
-                   order: list[str] | None = None, log=print, progress=None) -> str:
-    """Returns 'ok (<platform>)', 'skipped (already exists)', 'not found (...)' or 'error: ...'."""
-    target = os.path.join(out_dir, f"{track.filename}.{fmt}")
-    if os.path.exists(target):
+                   order: list[str] | None = None, log=print, progress=None, stop=lambda: False) -> str:
+    """Returns 'ok (<platform>)', 'skipped (already exists)', 'not found (...)', 'error: ...' or 'stopped'."""
+    track.path = os.path.join(out_dir, f"{track.filename}.{fmt}")
+    if os.path.exists(track.path):
         return "skipped (already exists)"
 
-    opts = _ydl_opts(out_dir, track.filename, "audio", fmt, quality, progress)
     # Overwrite the YouTube tags with the Spotify ones
-    opts["postprocessor_args"] = {
+    tags = {"postprocessor_args": {
         "ffmpeg": [
             "-metadata", f"title={track.title}",
             "-metadata", f"artist={track.artist}",
             "-metadata", f"album={track.album}",
         ]
-    }
+    }}
 
     # Platform by platform: when there is no exact match, or none of the matches can be
     # downloaded (removed, region-locked...), go on to the next platform.
     order = order or ["ytmusic", "youtube"]
     last_error = ""
     for n, source in enumerate(order):
+        if stop():
+            return "stopped"
         try:
             candidates = good_matches(track, source)
         except Exception as e:
@@ -743,12 +823,13 @@ def download_track(track: Track, out_dir: str, fmt: str, quality: str,
             log(f"    {last_error}")
             continue
         for c in candidates[:3]:
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    ydl.download([f"https://www.youtube.com/watch?v={c['id']}"])
+            result = _save(f"https://www.youtube.com/watch?v={c['id']}", track.path, "audio", fmt, quality, progress,
+                           stop, tags)
+            if result == "ok":
                 return f"ok ({SOURCES[source]})"
-            except Exception as e:
-                last_error = _error_text(e)
+            if result == "stopped" or is_bot_block(result):   # blocked: more attempts only make it last longer
+                return result
+            last_error = result.removeprefix("error: ")
         if n + 1 < len(order):
             why = tr("download failed") if candidates else tr("no exact match")
             log(tr("    {0} on {1}, trying {2}", why, SOURCES[source], SOURCES[order[n + 1]]))
@@ -772,7 +853,7 @@ def link_host(link: str) -> str:
 
 
 def is_spotify_link(link: str) -> bool:
-    return link.startswith("spotify:") or link_host(link).endswith("spotify.com")
+    return link.startswith("spotify:") or f".{link_host(link)}".endswith(".spotify.com")
 
 
 def is_youtube_link(link: str) -> bool:
@@ -804,6 +885,8 @@ class MediaItem:
     url: str
     uploader: str = ""
     referer: str = ""   # page it was found on, for files that yt-dlp didn't find itself
+    file: bool = False  # a program, archive...: title is its file name and it is saved exactly as it is
+    path: str = ""      # where it was saved, or already was
 
     @property
     def artist(self) -> str:   # shown in the same column as a Spotify artist
@@ -864,6 +947,37 @@ def _entry_url(entry: dict) -> str:
     return url
 
 
+def _unique_titles(items: list[MediaItem]) -> list[MediaItem]:
+    """Different videos with the same title get different file names, or only the first would be saved."""
+    used: dict[str, int] = {}
+    seen: set[tuple[str, str]] = set()
+    for item in items:
+        name = item.filename.casefold()
+        if (name, item.url) in seen:   # the same video twice in a playlist
+            continue
+        seen.add((name, item.url))
+        n = used[name] = used.get(name, 0) + 1
+        if n > 1:
+            item.title = f"{item.title[:140]} ({n})"
+    return items
+
+
+def _playlist_entries(ydl, info: dict, depth: int = 0) -> list[dict]:
+    """The videos of a playlist. A channel is a list of lists (Videos, Live, Shorts): they are opened too."""
+    entries = []
+    for e in info.get("entries") or []:
+        if e and e.get("ie_key") == "YoutubeTab" and depth < 2:
+            try:
+                entries += _playlist_entries(ydl, ydl.extract_info(e["url"], download=False) or {}, depth + 1)
+            except yt_dlp.utils.DownloadError:   # an empty or hidden tab
+                continue
+        elif e and e.get("entries") is not None and depth < 2:
+            entries += _playlist_entries(ydl, e, depth + 1)
+        elif e:
+            entries.append(e)
+    return entries
+
+
 def get_media(link: str, log=print) -> tuple[str, list[MediaItem], bool]:
     """
     Read a YouTube / other link without downloading.
@@ -872,11 +986,16 @@ def get_media(link: str, log=print) -> tuple[str, list[MediaItem], bool]:
     if "://" not in link:
         link = f"https://{link}"
     log(tr("Reading the link…"))
+    program = files.program(link)
+    if program:   # a link to setup.exe is a program even when Audio or Video is chosen
+        return program.name, [_file_item(program)], False
     opts = {"quiet": True, "no_warnings": True, "no_color": True,
             "extract_flat": "in_playlist", "noplaylist": True, **_cookie_opts()}
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(link, download=False)
+            if info and info.get("entries") is not None:
+                info["entries"] = _playlist_entries(ydl, info)
     except Exception as e:
         return _search_page(link, _error_text(e), log)
     if not info:
@@ -900,13 +1019,46 @@ def get_media(link: str, log=print) -> tuple[str, list[MediaItem], bool]:
                     url = next((f["url"] for f in reversed(e.get("formats") or []) if f.get("url")), "")
                     if url:
                         items.append(MediaItem(e.get("title") or url, url, referer=link))
-        return (info.get("title") or "Playlist", items, True) if items else _search_page(link, "", log)
+        return (info.get("title") or "Playlist", _unique_titles(items), True) if items else _search_page(link, "", log)
 
     if info.get("is_live"):
         raise DownloaderError(tr("This is a live stream. It can be downloaded once it has ended."))
     item = MediaItem(info.get("title") or info.get("id") or "download", info.get("webpage_url") or link,
                      info.get("channel") or info.get("uploader") or info.get("extractor_key") or "")
     return item.title, [item], False
+
+
+def _file_item(f: files.File) -> MediaItem:
+    return MediaItem(f.name, f.url, f.info, f.referer, file=True)
+
+
+def get_files(link: str, log=print) -> tuple[str, list[MediaItem], bool]:
+    """Like get_media(), for programs and any other files: the link itself, or the files its page links to."""
+    if "://" not in link:
+        link = f"https://{link}"
+    log(tr("Reading the link…"))
+    try:
+        name, found = files.find_files(link, log)
+    except requests.RequestException as e:
+        raise DownloaderError(tr("Could not read this link:\n"
+                                 "{0}", _request_error(e))) from e
+    if not found:
+        raise DownloaderError(tr("No files were found at this link. They may only appear after pressing a button or "
+                                 "logging in. Open the page in your browser, right-click the download button, copy "
+                                 "its link and paste it here."))
+    return name, [_file_item(f) for f in found], False
+
+
+def _request_error(e: Exception) -> str:
+    """A short reason why a site or a file could not be opened."""
+    response = getattr(e, "response", None)
+    if response is not None:
+        return tr("The site answered: {0}", f"{response.status_code} {response.reason or ''}".strip())
+    if isinstance(e, (requests.Timeout, urllib3.exceptions.TimeoutError)):
+        return tr("The site took too long to answer.")
+    if isinstance(e, (requests.ConnectionError, urllib3.exceptions.HTTPError)):
+        return tr("The connection to the site failed or was interrupted.")
+    return _error_text(e)
 
 
 def _search_page(link: str, problem: str, log=print) -> tuple[str, list[MediaItem], bool]:
@@ -922,25 +1074,123 @@ def _search_page(link: str, problem: str, log=print) -> tuple[str, list[MediaIte
     if not found:
         raise DownloaderError(tr("{0}\n\n"
                                  "The page was also searched for audio and video files, but none were found. They may "
-                                 "only appear after pressing Play or logging in, or be protected.", message))
+                                 "only appear after pressing Play or logging in, or be protected.\n\n"
+                                 "For a program or another kind of file, choose the type “File”.", message))
     items = [MediaItem(f.title, f.url, f.info, f.referer) for f in found]
     return title, items, len(items) > 1
 
 
-def download_media(item: MediaItem, out_dir: str, kind: str, fmt: str, quality: str, log=print,
-                   progress=None) -> str:
-    """kind is 'audio' or 'video'. Returns 'ok (...)', 'skipped (already exists)' or 'error: ...'."""
-    if os.path.exists(os.path.join(out_dir, f"{item.filename}.{fmt}")):
-        return "skipped (already exists)"
-    opts = _ydl_opts(out_dir, item.filename, kind, fmt, quality, progress)
-    if item.referer:
-        opts["http_headers"] = {"Referer": item.referer}
+def _mark_from_internet(path: str) -> None:
+    """Tell Windows that the file came from the internet, as browsers do, so that it is checked when opened."""
+    if sys.platform == "win32":
+        try:
+            with open(f"{path}:Zone.Identifier", "w", encoding="ascii") as f:
+                f.write("[ZoneTransfer]\nZoneId=3\n")
+        except OSError:   # a disk that can't keep the mark (FAT, exFAT)
+            pass
+
+
+def _free_path(out_dir: str, name: str, size: int | None) -> tuple[str, bool]:
+    """(where to save a file, is it already there?): another name if a different file has this one."""
+    n, path = 1, os.path.join(out_dir, name)
+    while os.path.exists(path):
+        if size is None or os.path.getsize(path) == size:
+            return path, True
+        n += 1
+        path = os.path.join(out_dir, files.numbered(name, n))
+    return path, False
+
+
+def download_file(item: MediaItem, out_dir: str, progress=None, stop=lambda: False) -> str:
+    """
+    Save a file as it is; it is never opened or run. Returns 'ok (...)', 'skipped (already exists)',
+    'error: ...' or 'stopped' (stop() became True; nothing is kept).
+    """
+    hook = (_progress_hooks(progress).get("progress_hooks") or [lambda d: None])[0]
+    session = files.new_session()
+    headers = {"Accept-Encoding": "identity", **({"Referer": item.referer} if item.referer else {})}
+    path, part, done, total, version, problem = None, "", 0, None, "", ""
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([item.url])
-    except Exception as e:
-        return f"error: {_error_text(e)}"
-    return f"ok ({fmt})"
+        os.makedirs(out_dir, exist_ok=True)
+        for attempt in range(FILE_ATTEMPTS):
+            if attempt:
+                end = time.monotonic() + 2 * attempt
+                while time.monotonic() < end and not stop():
+                    time.sleep(0.1)
+            if stop():
+                return "stopped"
+            resume = {"Range": f"bytes={done}-", "If-Range": version} if done and version else {}
+            try:
+                with session.get(item.url, headers={**headers, **resume}, timeout=(10, 30), stream=True) as r:
+                    r.raise_for_status()
+                    if files.is_page(r):
+                        return "error: " + tr("The site sent a web page instead of the file. The link may have "
+                                              "expired or need a login.")
+                    if not (r.status_code == 206 and r.headers.get("Content-Range", "").startswith(f"bytes {done}-")):
+                        done = 0   # from the beginning
+                        # compressed only for the trip; a .tar.gz that is announced like that is kept as it is
+                        packed = r.headers.get("Content-Encoding", "identity").lower() != "identity" \
+                            and not item.title.lower().endswith((".gz", ".tgz"))
+                        length = r.headers.get("Content-Length", "")
+                        total = int(length) if length.isdigit() and not packed else None
+                        etag = r.headers.get("ETag", "")
+                        version = "" if packed else etag if etag.startswith('"') else r.headers.get("Last-Modified", "")
+                    if path is None:
+                        item.path, exists = _free_path(out_dir, item.title, total)
+                        if exists:
+                            return "skipped (already exists)"
+                        path = item.path
+                        part = path + ".part"
+                    began, before = time.monotonic(), done
+                    with open(part, "ab" if done else "wb") as f:
+                        for data in r.raw.stream(65536, decode_content=packed):
+                            if stop():
+                                return "stopped"
+                            f.write(data)
+                            done += len(data)
+                            speed = (done - before) / max(time.monotonic() - began, 0.001)
+                            hook({"status": "downloading", "filename": part, "downloaded_bytes": done,
+                                  "total_bytes": total, "speed": speed,
+                                  "eta": (total - done) / speed if total and speed else None})
+                if total is not None and done != total:
+                    problem = tr("The connection to the site failed or was interrupted.")
+                    if done > total:
+                        done = 0
+                    continue
+                _mark_from_internet(part)
+                os.replace(part, path)
+                hook({"status": "finished", "filename": part})
+                return f"ok ({os.path.splitext(path)[1][1:].lower() or 'file'})"
+            except (requests.RequestException, urllib3.exceptions.HTTPError) as e:
+                problem = _request_error(e)
+                status = getattr(getattr(e, "response", None), "status_code", 500)
+                if status == 416:   # the file on the site has changed: from the beginning
+                    done = 0
+                elif 400 <= status < 500 and status not in (408, 429):   # trying again won't help
+                    break
+        return f"error: {problem}"
+    except OSError as e:   # disk full, no permission...
+        return f"error: {e.strerror or e}"
+    finally:
+        if part and os.path.exists(part):
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+
+
+def download_media(item: MediaItem, out_dir: str, kind: str, fmt: str, quality: str, log=print,
+                   progress=None, stop=lambda: False) -> str:
+    """
+    kind is 'audio' or 'video'. Returns 'ok (...)', 'skipped (already exists)', 'error: ...' or 'stopped'.
+    (For an item that is a file: download_file.)
+    """
+    item.path = os.path.join(out_dir, f"{item.filename}.{fmt}")
+    if os.path.exists(item.path):
+        return "skipped (already exists)"
+    extra = {"http_headers": {"Referer": item.referer}} if item.referer else {}
+    result = _save(item.url, item.path, kind, fmt, quality, progress, stop, extra)
+    return f"ok ({fmt})" if result == "ok" else result
 
 
 def failed_path(out_dir: str, playlist: str = "") -> str:

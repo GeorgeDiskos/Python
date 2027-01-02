@@ -9,6 +9,8 @@ import os
 import queue
 import random
 import shutil
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -17,22 +19,27 @@ from tkinter import filedialog, ttk
 
 import dialogs as messagebox
 import dowloader as dl
+import history
 import i18n
 import organizer
 import theme
+import updater
 from i18n import tr, trn
 from theme import BG, BLUE, CONTROL, FG, GREEN_TEXT, HOVER, MUTED, PANEL, RED, SELECTED, YELLOW, px
 
 SEARCH_OPTIONS = ["YouTube Music → YouTube", "YouTube → YouTube Music"]
 SOURCES = {"spotify": "Spotify", "youtube": "YouTube", "other": "Other link"}
 # These and the texts below are translated with tr() where they are shown
-KINDS = {"audio": "Audio", "video": "Video"}
+KINDS = {"audio": "Audio", "video": "Video", "file": "File"}
+SOURCE_KINDS = {"spotify": ("audio",), "youtube": ("audio", "video"), "other": ("audio", "video", "file")}
+AS_IS = "—"   # format and quality of the type File: it is saved as it is
 HINTS = {
     "spotify": "Finds every song of a Spotify playlist, album or track on YouTube Music / YouTube "
                "and saves it as an audio file.",
     "youtube": "Downloads a YouTube video, playlist or channel as audio or video.",
     "other": "Downloads audio or video from a link on almost any site (SoundCloud, Vimeo, TikTok, "
-             "X, Instagram, Facebook, direct file links…). Other pages are searched for audio and video files.",
+             "X, Instagram, Facebook, direct file links…). Other pages are searched for audio and video files. "
+             "For programs and other files choose the type File.",
 }
 PLACEHOLDERS = {
     "spotify": "Paste a Spotify playlist, album or track link to start.",
@@ -44,10 +51,26 @@ STATUS_COLORS = {"weak": YELLOW, "ok": GREEN_TEXT, "skipped": MUTED, "downloadin
 
 
 def kind_options(kind: str) -> tuple[list[str], list[str], str]:
-    """(formats, qualities as shown, unit after the quality) of audio / video."""
+    """(formats, qualities as shown, unit after the quality) of audio / video / file."""
+    if kind == "file":
+        return [AS_IS], [AS_IS], ""
     if kind == "video":
         return list(dl.VIDEO_FORMATS), [tr("Best")] + [f"{q}p" for q in dl.VIDEO_QUALITIES[1:]], ""
     return list(dl.AUDIO_FORMATS), list(dl.AUDIO_QUALITIES), "kbps"
+
+
+def show_in_folder(path: str, parent: tk.Misc) -> None:
+    """Open the folder of a downloaded file with the file selected. The file itself is never opened."""
+    folder = os.path.dirname(path)
+    if os.path.isfile(path):
+        # a text and not a list: Explorer wants the quotes only around the path
+        subprocess.Popen(f'explorer /select,"{os.path.normpath(path)}"')
+    elif os.path.isdir(folder):
+        messagebox.showinfo(tr("Show in folder"), tr("The file is no longer there; it was moved, renamed or deleted. "
+                                                     "Its folder will open."), parent=parent)
+        os.startfile(folder)
+    else:
+        messagebox.showwarning(tr("Show in folder"), tr("This folder no longer exists:\n{0}", folder), parent=parent)
 
 
 class App(tk.Tk):
@@ -79,6 +102,7 @@ class App(tk.Tk):
         self.position: dict[int, int] = {}    # table row -> its place in the current run
         self.failed_dialog: "FailedDialog | None" = None
         self.settings: "Settings | None" = None
+        self.history_window: "History | None" = None
         self.retry_prefix = ""                # 'Retry 1 of 2: My playlist · ' while retrying
 
         self.link_var = tk.StringVar()
@@ -93,13 +117,88 @@ class App(tk.Tk):
         self.labels: list[str] = []
         self.noun = "songs"
         # the format / quality picked for each type, so switching back keeps them
-        self.choice = {"audio": ("mp3", "320"), "video": ("mp4", tr("Best"))}
+        self.choice = {"audio": ("mp3", "320"), "video": ("mp4", tr("Best")), "file": (AS_IS, AS_IS)}
         self.shown_kind = "audio"
+        self.paths: dict[int, str] = {}       # table row -> its file
+        self.closing = False
+        self.restart = False                  # start the app again after it closes
+        self.updating = False                 # yt-dlp is being replaced: nothing can be downloaded
+        self.login_thread: threading.Thread | None = None   # waits for the answer of the browser
+        self._load_choices()
 
         theme.apply(self)
+        theme.fix_text_fields(self)
         self._build()
         self._update_mode()
+        self.protocol("WM_DELETE_WINDOW", self._close)
         self.after(100, self._poll_events)
+
+    # ------------------------------------------- what was chosen last time --
+    def _load_choices(self) -> None:
+        saved = dl.load_config().get("choices")
+        if not isinstance(saved, dict):
+            return
+        for kind, value in (saved.get("formats") or {}).items():
+            if kind in ("audio", "video"):
+                formats, qualities, _ = kind_options(kind)
+                fmt, quality = value
+                quality = tr("Best") if quality == "best" else quality
+                if fmt in formats and quality in qualities:
+                    self.choice[kind] = (fmt, quality)
+        if saved.get("source") in SOURCES:
+            self.source_var.set(saved["source"])
+        if saved.get("kind") in KINDS:
+            self.kind_var.set(saved["kind"])
+            self.shown_kind = saved["kind"]
+        self.format_var.set(self.choice[self.shown_kind][0])
+        self.quality_var.set(self.choice[self.shown_kind][1])
+        if saved.get("search") in SEARCH_OPTIONS:
+            self.search_var.set(saved["search"])
+        if saved.get("folder"):
+            self.folder_var.set(saved["folder"])
+
+    def _save_choices(self) -> None:
+        formats = {kind: [fmt, "best" if quality == tr("Best") else quality]
+                   for kind, (fmt, quality) in self._choices().items()}
+        choices = {"source": self.source_var.get(), "kind": self.kind_var.get(), "formats": formats,
+                   "search": self.search_var.get(), "folder": self.folder_var.get()}
+        try:
+            config = dl.load_config()
+            if config.get("choices") != choices:
+                dl.save_config({**config, "choices": choices})
+        except OSError:   # not worth stopping a download
+            pass
+
+    def _close(self) -> None:
+        """Close the app, but not by accident in the middle of something."""
+        if self.closing:
+            return
+        if self._busy():
+            question = tr("A download is in progress. Stop it and close?")
+        elif self.queue:
+            question = trn(len(self.queue), "There is {0} link in the queue that was not downloaded. Close anyway?",
+                           "There are {0} links in the queue that were not downloaded. Close anyway?")
+        else:
+            question = ""
+        if self.updating:
+            messagebox.showinfo(tr("Close"), tr("yt-dlp is being updated. Wait until it has finished."), parent=self)
+            return
+        if question and not messagebox.askyesno(tr("Close"), question, parent=self):
+            self.restart = False
+            return
+        self.closing = True
+        self._save_choices()
+        self.stop_flag.set()
+        self.status_var.set(tr("Stopping…"))
+        end = time.monotonic() + 6
+
+        def wait() -> None:   # gives the download the time to remove its unfinished files
+            if self.worker and self.worker.is_alive() and time.monotonic() < end:
+                self.after(100, wait)
+            else:
+                self.destroy()
+
+        wait()
 
     # ------------------------------------------------------------------ UI --
     def _build(self) -> None:
@@ -112,6 +211,7 @@ class App(tk.Tk):
         header.pack(fill="x")
         ttk.Label(header, text="Media Downloader", style="Title.TLabel").pack(side="left")
         ttk.Button(header, text=tr("Settings…"), command=self._open_settings).pack(side="right")
+        ttk.Button(header, text=tr("History"), command=self._open_history).pack(side="right", padx=(0, 8))
         # whether the logins work; a click opens their settings
         self.yt_label = ttk.Label(header, cursor="hand2")
         self.yt_label.pack(side="right", padx=(0, 16))
@@ -160,7 +260,7 @@ class App(tk.Tk):
         ttk.Label(row, text=tr("Save to"), width=side).pack(side="left")
         ttk.Entry(row, textvariable=self.folder_var).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text=tr("Browse…"), command=self._browse).pack(side="left", padx=(8, 0))
-        self.open_btn = ttk.Button(row, text=tr("Open folder"), command=self._open_folder, state="disabled")
+        self.open_btn = ttk.Button(row, text=tr("Open folder"), command=self._open_folder)
         self.open_btn.pack(side="left", padx=(8, 0))
         self.organize_btn = ttk.Button(row, text=tr("Organize songs…"), command=self._open_organizer)
         self.organize_btn.pack(side="left", padx=(8, 0))
@@ -220,7 +320,7 @@ class App(tk.Tk):
         self.queue_box = ttk.Frame(root)
         queue_btns = ttk.Frame(self.queue_box)
         queue_btns.pack(side="right", anchor="n", padx=(8, 0))
-        ttk.Button(queue_btns, text=tr("Choose songs…"), command=self._choose_queued).pack(fill="x", pady=(0, 6))
+        ttk.Button(queue_btns, text=tr("Choose what…"), command=self._choose_queued).pack(fill="x", pady=(0, 6))
         ttk.Button(queue_btns, text=tr("Remove"), command=self._remove_queued).pack(fill="x")
         ttk.Button(queue_btns, text=tr("Clear queue"), command=self._clear_queue).pack(fill="x", pady=(6, 0))
         self.queue_tree = ttk.Treeview(self.queue_box, columns=("link", "type", "folder", "status"),
@@ -256,7 +356,7 @@ class App(tk.Tk):
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-
+        self.tree.bind("<Double-Button-1>", self._show_row)
 
     # ------------------------------------------------------------- actions --
     def _paste(self) -> None:
@@ -275,12 +375,28 @@ class App(tk.Tk):
             self._settings_applied(len(selected))
 
     def _open_folder(self) -> None:
-        path = self.out_dir or self.folder_var.get()
+        path = self.out_dir if os.path.isdir(self.out_dir or "") else self.folder_var.get()
         if os.path.isdir(path):
             os.startfile(path)
+        else:
+            self.status_var.set(tr("This folder will be created with the first download."))
+
+    def _show_row(self, event: tk.Event) -> None:
+        """Double click on a downloaded row: show its file."""
+        iid = self.tree.identify_row(event.y)
+        if iid.isdigit() and int(iid) in self.paths:
+            show_in_folder(self.paths[int(iid)], self)
 
     def _open_organizer(self) -> None:
         Organizer(self)
+
+    def _open_history(self) -> None:
+        if self.history_window and self.history_window.winfo_exists():
+            self.history_window.deiconify()
+            self.history_window.lift()
+            self.history_window.focus_set()
+        else:
+            self.history_window = History(self)
 
     def _set_running(self, running: bool) -> None:
         self.running = running
@@ -301,11 +417,11 @@ class App(tk.Tk):
     def _update_mode(self) -> None:
         """Show the options that fit the chosen source and type."""
         source = self.source_var.get()
-        if source == "spotify":
+        if self.kind_var.get() not in SOURCE_KINDS[source]:
             self.kind_var.set("audio")   # Spotify songs are found on YouTube Music as audio
         kind = self.kind_var.get()
-        self.kind_btns["video"].configure(state="disabled" if source == "spotify" else "normal")
-        self.kind_btns["audio"].configure(state="normal")
+        for key, b in self.kind_btns.items():
+            b.configure(state="normal" if key in SOURCE_KINDS[source] else "disabled")
         self.kind_note.configure(text=tr("Spotify: audio only") if source == "spotify" else "")
 
         if kind != self.shown_kind:   # remember the old type's choice, bring back this one's
@@ -314,8 +430,9 @@ class App(tk.Tk):
             self.format_var.set(self.choice[kind][0])
             self.quality_var.set(self.choice[kind][1])
         formats, qualities, unit = kind_options(kind)
-        self.format_box.configure(values=formats)
-        self.quality_box.configure(values=qualities)
+        state = "disabled" if kind == "file" else "readonly"
+        self.format_box.configure(values=formats, state=state)
+        self.quality_box.configure(values=qualities, state=state)
         self.unit_label.configure(text=unit)
 
         if source == "spotify":
@@ -371,6 +488,8 @@ class App(tk.Tk):
                        "No: don't continue. You can put each link in the right place yourself.", tr(SOURCES[chosen]), lines, more))
         if "spotify" in found and self.kind_var.get() == "video":
             text += tr("\n\nSpotify links are downloaded as audio only.")
+        if self.kind_var.get() == "file" and set(found) != {"other"}:
+            text += tr("\n\nThe type “File” is only for “Other link”. Spotify and YouTube links are downloaded as audio.")
         if not messagebox.askyesno(tr("Link from another source"), text, parent=self):
             return None
         if len(found) == 1:
@@ -381,12 +500,17 @@ class App(tk.Tk):
     def _entries(self) -> list[dict] | None:
         """The links in the link box with the options chosen now, or None (with a message) if one is wrong."""
         links = list(dict.fromkeys(self.link_var.get().split()))   # several links can be pasted together
+        folder = os.path.expandvars(self.folder_var.get().strip().strip('"'))
+        if links and not os.path.isabs(folder):
+            messagebox.showwarning(tr("Save to"), tr("Choose the folder where the files will be saved."), parent=self)
+            return None
+        self.folder_var.set(folder)
         sources = self._sort_links(links)
         if sources is None:
             return None
 
         def options(source: str) -> dict:
-            kind = "audio" if source == "spotify" else self.kind_var.get()
+            kind = self.kind_var.get() if self.kind_var.get() in SOURCE_KINDS[source] else "audio"
             fmt, quality = self._choices()[kind]
             return self._to_entry({"kind": kind, "fmt": fmt, "quality": quality, "search": self.search_var.get()})
 
@@ -402,7 +526,7 @@ class App(tk.Tk):
         } for link in links]
 
     def _choices(self) -> dict[str, tuple[str, str]]:
-        """The format and quality chosen for audio and for video."""
+        """The format and quality chosen for each type."""
         return {**self.choice, self.shown_kind: (self.format_var.get(), self.quality_var.get())}
 
     @staticmethod
@@ -421,6 +545,13 @@ class App(tk.Tk):
         return {"kind": entry["kind"], "fmt": entry["fmt"], "quality": quality,
                 "search": SEARCH_OPTIONS[0 if entry["order"][0] == "ytmusic" else 1]}
 
+    @staticmethod
+    def _change_entry(entry: dict, settings: dict) -> None:
+        """New settings for a link of the queue."""
+        if (entry["kind"] == "file") != (settings.get("kind", entry["kind"]) == "file"):
+            entry.update(media=None, picked=None, error="")   # its page has to be searched for something else
+        entry.update(settings)
+
     def _confirm_settings(self, entries: list[dict]) -> bool:
         """Show the settings of these entries, source by source, to check or change. False if cancelled."""
         groups = {source: [e for e in entries if e["source"] == source] for source in SOURCES}
@@ -434,7 +565,7 @@ class App(tk.Tk):
         for source, group in groups.items():
             for e in group:
                 if after[source] != before[source]:   # not changed: links with settings of their own keep them
-                    e.update(self._to_entry(after[source]))
+                    self._change_entry(e, self._to_entry(after[source]))
                 e["confirmed"] = True
         return True
 
@@ -455,13 +586,13 @@ class App(tk.Tk):
                               "quality": self.quality_var.get(), "search": self.search_var.get()})
         if field == "order":
             entries = [e for e in entries if e["source"] == "spotify"]
-        elif new["kind"] == "video":
-            entries = [e for e in entries if e["source"] != "spotify"]   # Spotify: audio only
+        else:
+            entries = [e for e in entries if new["kind"] in SOURCE_KINDS[e["source"]]]   # Spotify: audio only
         for e in entries:
             if field == "order" or (field != "kind" and e["kind"] == new["kind"]):
                 e[field] = new[field]
             else:   # another type: its format and quality don't fit this one
-                e.update({key: new[key] for key in ("kind", "fmt", "quality")})
+                self._change_entry(e, {key: new[key] for key in ("kind", "fmt", "quality")})
         self._settings_applied(len(entries))
 
     def _settings_applied(self, count: int) -> None:
@@ -488,7 +619,11 @@ class App(tk.Tk):
             return False
         same = lambda a, b: all(a[k] == b[k] for k in ("link", "folder", "kind", "fmt", "quality"))
         new = [e for e in entries if not any(same(e, q) for q in self.queue)]
-        if any(not dl.is_single_video(e["link"]) for e in new):
+        for e in new:
+            if e["kind"] == "file":   # there are no playlists of files: they go in the chosen folder
+                e["subfolder"] = False
+        ask = [e for e in new if e["kind"] != "file"]
+        if any(not dl.is_single_video(e["link"]) for e in ask):
             # asked now, so that the queue never stops to wait for an answer
             create = messagebox.askyesnocancel(
                 tr("Create a new folder?"),
@@ -498,7 +633,7 @@ class App(tk.Tk):
                    "No: save the files directly in the folder you chose.", self.folder_var.get()), parent=self)
             if create is None:
                 return False
-            for e in new:
+            for e in ask:
                 e["subfolder"] = create
         if self._busy() and len(new) > 1 and not self._confirm_settings(new):
             return False   # (when nothing is downloading, the settings are shown by start())
@@ -515,8 +650,9 @@ class App(tk.Tk):
         self.queue_rows = list(self.queue)
         for i, e in enumerate(self.queue):
             quality = e["quality"] + (" kbps" if e["kind"] == "audio" else "p" if e["quality"].isdigit() else "")
+            what = tr("File") if e["kind"] == "file" else f"{e['fmt']} · {quality}"
             self.queue_tree.insert("", "end", iid=str(i), tags=("failed",) if e["error"] else (), values=(
-                f"{e['media'][0]} · {e['link']}" if e["media"] else e["link"], f"{e['fmt']} · {quality}", e["folder"] + (tr(" (new folder)") if e["subfolder"] else ""),
+                f"{e['media'][0]} · {e['link']}" if e["media"] else e["link"], what, e["folder"] + (tr(" (new folder)") if e["subfolder"] else ""),
                 self._queue_status(e)))
         self.queue_tree.selection_set([str(i) for i, e in enumerate(self.queue) if any(e is x for x in selected)])
         self.queue_tree.heading("link", text=tr("Queue ({0})", len(self.queue)), anchor="w")
@@ -536,7 +672,7 @@ class App(tk.Tk):
         return tr("Waiting")
 
     def _choose_queued(self) -> None:
-        """Choose which songs of the selected link in the queue to download."""
+        """Choose which songs or files of the selected link in the queue to download."""
         selected = self.queue_tree.selection()
         if not selected:
             self.status_var.set(tr("Select a link in the queue first."))
@@ -545,13 +681,16 @@ class App(tk.Tk):
         if entry["choosing"]:
             return
         entry["choosing"] = True   # the queue doesn't start this link in the meantime
+        asked = dict(entry)        # its type can change while it is being read
         self._refresh_queue()
 
         def work() -> None:
             error = ""
             try:
                 if not entry["media"]:
-                    entry["media"] = self._read_media(entry, log=lambda m: None, warn=lambda m: None)
+                    media = self._read_media(asked, log=lambda m: None, warn=lambda m: None)
+                    if (asked["kind"] == "file") == (entry["kind"] == "file"):
+                        entry["media"] = media
             except dl.DownloaderError as e:
                 error = str(e)
             self.events.put(("queue_read", entry, error))
@@ -563,7 +702,10 @@ class App(tk.Tk):
         def done(picked: list[int] | None) -> None:
             entry["choosing"] = False
             if picked is not None:
-                entry["picked"] = None if len(picked) == len(entry["media"][1]) else picked
+                # (all the files of a page are downloaded only if the user has checked them, see _run)
+                everything = len(picked) == len(entry["media"][1]) and entry["kind"] != "file"
+                entry["picked"] = None if everything else picked
+                entry["error"] = ""
             self._refresh_queue()
             if self.waiting:
                 self.waiting = False
@@ -575,13 +717,16 @@ class App(tk.Tk):
         elif error:
             done(None)
             messagebox.showerror(tr("Error"), error, parent=self)
+        elif not entry["media"]:   # the type was changed in the meantime
+            done(None)
         elif len(entry["media"][1]) < 2:
             done(None)
             messagebox.showinfo(tr("Nothing to choose"), tr("There is only one file at this link."), parent=self)
         else:
             self._refresh_queue()
             name, tracks, _ = entry["media"]
-            SongPicker(self, name, tracks, entry["picked"], tr("Save"), done)
+            picked = [] if entry["picked"] is None and entry["kind"] == "file" else entry["picked"]
+            SongPicker(self, name, tracks, picked, tr("Save"), done)
 
     def _remove_queued(self) -> None:
         for i in sorted((int(iid) for iid in self.queue_tree.selection()), reverse=True):
@@ -596,15 +741,21 @@ class App(tk.Tk):
         """Download the link of the link box, or the whole queue if there is one."""
         if self._busy():
             return
-        if not shutil.which("ffmpeg"):
+        if self.updating:
+            self.status_var.set(tr("yt-dlp is being updated. Wait until it has finished."))
+            return
+        if not self.queue and not self.link_var.get().strip():
+            messagebox.showwarning(tr("Missing link"), tr("Paste a link first."))
+            return
+        kinds = {e["kind"] for e in self.queue}
+        if self.link_var.get().strip():
+            kinds.add(self.kind_var.get())
+        if kinds != {"file"} and not shutil.which("ffmpeg"):   # files are saved as they are
             messagebox.showerror(tr("ffmpeg missing"), tr("ffmpeg was not found on PATH.\nInstall it with: winget install ffmpeg"))
             return
         if not self.queue:
             entries = self._entries()
             if entries is None:
-                return
-            if not entries:
-                messagebox.showwarning(tr("Missing link"), tr("Paste a link first."))
                 return
             if len(entries) == 1:
                 entries[0]["direct"] = True
@@ -618,6 +769,8 @@ class App(tk.Tk):
                 self.status_var.set(tr("The links are in the queue. Press Download to start."))
                 return
 
+        self._save_choices()
+        self.paths = {}
         self.tree.delete(*self.tree.get_children())
         self._show_notice("")
         self.overall_text.configure(text="")
@@ -635,7 +788,7 @@ class App(tk.Tk):
         if not ready:
             if self.queue:
                 self.waiting = True   # goes on from _queue_read()
-                self.status_var.set(tr("Waiting for you to choose the songs of the next link…"))
+                self.status_var.set(tr("Waiting for you to choose what to download from the next link…"))
             else:   # the last link was removed
                 self._finish_queue(False)
             return
@@ -689,6 +842,10 @@ class App(tk.Tk):
             msg += tr(". {0} in the queue, press Download to continue", waiting)
         self.unreadable = []
         self.status_var.set(msg + ".")
+        self.title("Media Downloader")
+        if self.closing:
+            return
+        theme.call_attention(self)
         if self.failed:
             self.failed_dialog = FailedDialog(self, self._failed_groups(), self._noun_of(self.failed))
 
@@ -738,6 +895,9 @@ class App(tk.Tk):
         """
         if self._busy():
             return
+        if self.updating:
+            self.status_var.set(tr("yt-dlp is being updated. Wait until it has finished."))
+            return
         groups = [group for key, group in self._failed_groups().items() if only is None or key in only]
         if not groups:
             return
@@ -768,7 +928,7 @@ class App(tk.Tk):
             self.waiting = False
             self._finish_queue(True)
             return
-        self.status_var.set(tr("Stopping after the current download…"))
+        self.status_var.set(tr("Stopping…"))
 
     def _show_notice(self, text: str) -> None:
         if text:
@@ -823,6 +983,12 @@ class App(tk.Tk):
     # -------------------------------------------------- background worker --
     def _run(self, entry: dict, first_row: int) -> None:
         """Runs in a thread; talks to the UI only through self.events."""
+        try:
+            self._run_entry(entry, first_row)
+        except Exception as e:   # anything unexpected: without this the window would wait for ever
+            self.events.put(("error", tr("Something went wrong.") + f"\n{type(e).__name__}: {e}"))
+
+    def _run_entry(self, entry: dict, first_row: int) -> None:
         source, link, folder, kind = entry["source"], entry["link"], entry["folder"], entry["kind"]
         info = lambda m: self.events.put(("info", m))
         self._refresh_login()
@@ -837,6 +1003,11 @@ class App(tk.Tk):
             self.events.put(("stopped",))
             return
         entry["media"] = (name, tracks, playlist)
+        if kind == "file" and not entry["direct"] and entry["picked"] is None and len(tracks) > 1:
+            # a page can link to dozens of files for every system, and the queue doesn't stop to ask
+            self.events.put(("error", tr("Choose files first: this page has {0} files. Select the link in the queue "
+                                         "and press “Choose what…”.", len(tracks))))
+            return
         if entry["direct"] and entry["picked"] is None and len(tracks) > 1:
             chosen: queue.Queue = queue.Queue()
             self.events.put(("ask_songs", name, tracks, chosen))
@@ -845,14 +1016,14 @@ class App(tk.Tk):
                 self.events.put(("cancelled",))
                 return
         if entry["picked"] is not None:
-            tracks = [tracks[i] for i in entry["picked"]]
+            tracks = [tracks[i] for i in entry["picked"] if i < len(tracks)]
 
         # A playlist / album / channel can get its own folder (the user is asked every time, for the
         # queue when the link is added);
         # a single video goes straight into the chosen folder.
         out_dir = folder
         if playlist:
-            subfolder = dl.INVALID_CHARS.sub("_", name).strip(" .")
+            subfolder = dl.INVALID_CHARS.sub("_", name).strip(" .")[:150].strip(" .") or "Playlist"
             create = entry["subfolder"]
             if create is None:
                 answer: queue.Queue = queue.Queue()
@@ -869,7 +1040,7 @@ class App(tk.Tk):
             self.events.put(("error", tr("Could not create the folder {0}:\n"
                                          "{1}", out_dir, e)))
             return
-        noun = "songs" if source == "spotify" else ("videos" if kind == "video" else "items")
+        noun = "songs" if source == "spotify" else {"video": "videos", "file": "files"}.get(kind, "items")
         job = {"source": source, "link": link, "out_dir": out_dir, "kind": kind, "fmt": entry["fmt"],
                "quality": entry["quality"], "order": entry["order"], "noun": noun,
                "playlist": (name.strip() or "Playlist") if playlist else "", "own_folder": out_dir != folder}
@@ -883,6 +1054,8 @@ class App(tk.Tk):
         try:
             if entry["source"] == "spotify":
                 media = (*dl.get_tracks(entry["link"], log=log, warn=warn), True)
+            elif entry["kind"] == "file":
+                media = dl.get_files(entry["link"], log=log)
             else:
                 media = dl.get_media(entry["link"], log=log)
         except dl.DownloaderError:
@@ -895,12 +1068,22 @@ class App(tk.Tk):
         return media
 
     def _refresh_login(self) -> None:
-        warning = dl.refresh_youtube_login()   # newest cookies from the browser, if logged in that way
+        try:
+            warning = dl.refresh_youtube_login()   # newest cookies from the browser, if logged in that way
+        except OSError as e:   # the ones saved last time are used
+            warning = tr("Using the YouTube login saved earlier: {0}", e.strerror or e)
         if warning:
             self.events.put(("warn", warning))
 
     def _retry(self, groups: list[tuple[str, list]]) -> None:
         """Runs in a thread, like _run, but the songs or videos are already known."""
+        try:
+            self._retry_groups(groups)
+        except Exception as e:   # see _run
+            self.events.put(("warn", tr("Something went wrong.") + f" {type(e).__name__}: {e}"))
+            self.events.put(("retry_done", 0, True))
+
+    def _retry_groups(self, groups: list[tuple[str, list]]) -> None:
         self._refresh_login()
         total, stopped = 0, False
         for n, (name, items) in enumerate(groups, 1):
@@ -952,18 +1135,33 @@ class App(tk.Tk):
             self.events.put(("status", i, "downloading", tr("Downloading…")))
             log = lambda msg, i=i: self.events.put(("status", i, "downloading", msg.strip().capitalize()))
             progress = lambda frac, text, i=i: self.events.put(("progress", i, frac, text))
+            stop = self.stop_flag.is_set
             try:
                 if source == "spotify":
-                    result = dl.download_track(track, out_dir, fmt, quality, order, log=log, progress=progress)
+                    result = dl.download_track(track, out_dir, fmt, quality, order, log=log, progress=progress,
+                                               stop=stop)
+                elif track.file:
+                    result = dl.download_file(track, out_dir, progress=progress, stop=stop)
                 else:
-                    result = dl.download_media(track, out_dir, kind, fmt, quality, log=log, progress=progress)
+                    result = dl.download_media(track, out_dir, kind, fmt, quality, log=log, progress=progress,
+                                               stop=stop)
             except Exception as e:
                 result = f"error: {dl._error_text(e)}"
+            if result == "stopped":   # in the middle of a file: it counts as not reached
+                reached -= 1
+                self.events.put(("status", i, "waiting", tr("Waiting")))
+                return finish(True)
             if uses_youtube:
                 self.downloaded_last = result.startswith("ok")
+            path = track.path or os.path.join(out_dir, f"{track.filename}.{fmt}")
+            if result.startswith(("ok", "skipped")):
+                self.events.put(("path", i, path))
             if result.startswith("ok"):
                 ok += 1
                 self.blocked = 0
+                saved = history.add(path, "file" if getattr(track, "file", False) else kind)
+                if saved:
+                    self.events.put(("saved", saved))
                 where = result[4:-1]  # "ok (YouTube Music)" -> "YouTube Music"
                 self.events.put(("status", i, "ok", tr("Done · {0}", where)))
             elif result.startswith("skipped"):
@@ -1008,7 +1206,11 @@ class App(tk.Tk):
                 self._handle(self.events.get_nowait())
         except queue.Empty:
             pass
-        self.after(100, self._poll_events)
+        finally:   # also after an unexpected error, or the window would never be updated again
+            try:
+                self.after(100, self._poll_events)
+            except (tk.TclError, RuntimeError):   # the app was closed
+                pass
 
     def _handle(self, event: tuple) -> None:
         kind = event[0]
@@ -1060,7 +1262,14 @@ class App(tk.Tk):
         elif kind == "ask_songs":
             _, name, tracks, chosen = event
             self.status_var.set(tr("Choose what to download…"))
-            SongPicker(self, name, tracks, None, tr("Download"), chosen.put)
+            SongPicker(self, name, tracks, [] if self.current["kind"] == "file" else None, tr("Download"), chosen.put)
+
+        elif kind == "path":
+            self.paths[event[1]] = event[2]
+
+        elif kind == "saved":
+            if self.history_window and self.history_window.winfo_exists():
+                self.history_window.add(event[1])
 
         elif kind == "queue_read":
             self._queue_read(event[1], event[2])
@@ -1093,19 +1302,22 @@ class App(tk.Tk):
 
         elif kind == "status":
             _, i, tag, text = event
-            values = list(self.tree.item(str(i), "values"))
-            values[3] = text
-            self.tree.item(str(i), values=values, tags=(tag,))
+            self.tree.set(str(i), "status", text)
+            self.tree.item(str(i), tags=(tag,))
             if tag == "downloading" and text == tr("Downloading…"):
                 self.tree.see(str(i))
                 self.status_var.set(tr("{0}Downloading {1} of {2}: {3}", self._queue_prefix(), self.position[i], self.total, self.labels[i]))
                 self._item_progress(0, tr("Searching…") if self.row_job[i]["source"] == "spotify" else tr("Starting…"))
+            elif tag == "waiting":   # stopped before it was complete
+                self._item_progress(0, "")
             elif tag != "downloading":
                 # step() wraps back to 0 when full, so set the value directly
                 self.progress.configure(value=float(self.progress["value"]) + 1)
                 done = int(float(self.progress["value"]))
                 self.overall_text.configure(text=tr("{0} of {1} {2}", done, self.total, tr(self.noun)) if self.total > 1
                                             else tr("{0} of 1", done))
+                if self.total > 1:   # also seen in the taskbar when the window is minimized
+                    self.title(f"{done}/{self.total} · Media Downloader")
                 if tag == "failed":
                     self._item_progress(0, tr("Not downloaded"))
                 else:
@@ -1115,11 +1327,9 @@ class App(tk.Tk):
             _, i, frac, text = event
             self._item_progress(frac, text)
             # the table row shows the percentage too
-            values = list(self.tree.item(str(i), "values"))
             first = text.split(" · ")[0]
-            pct = first if first.endswith("%") else ""
-            values[3] = tr("Downloading {0}", pct) if pct else text
-            self.tree.item(str(i), values=values, tags=("downloading",))
+            self.tree.set(str(i), "status", tr("Downloading {0}", first) if first.endswith("%") else text)
+            self.tree.item(str(i), tags=("downloading",))
 
         elif kind == "done":
             _, job, ok, failed, stopped = event
@@ -1199,15 +1409,18 @@ class SourceSettings(tk.Toplevel):
                 v["fmt"].set(choice[kind][0])
                 v["quality"].set(choice[kind][1])
             formats, qualities, unit_text = kind_options(kind)
-            format_box.configure(values=formats)
-            quality_box.configure(values=qualities)
+            state = "disabled" if kind == "file" else "readonly"
+            format_box.configure(values=formats, state=state)
+            quality_box.configure(values=qualities, state=state)
             unit.configure(text=unit_text)
 
         for key, text in KINDS.items():
+            if key == "file" and source != "other":
+                continue
             b = ttk.Radiobutton(row, text=tr(text), value=key, variable=v["kind"], style="Seg.Toolbutton",
                                 command=kind_changed, width=8)
             b.pack(side="left", padx=(0, 2))
-            if source == "spotify" and key == "video":   # Spotify: audio only
+            if key not in SOURCE_KINDS[source]:   # Spotify: audio only
                 b.configure(state="disabled")
         ttk.Label(row, text=tr("Format")).pack(side="left", padx=(16, 6))
         format_box = ttk.Combobox(row, textvariable=v["fmt"], state="readonly", width=7)
@@ -1435,7 +1648,8 @@ class FailedDialog(tk.Toplevel):
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
         self.tree.bind("<Double-Button-1>", lambda _: self._copy_selected())
-        self.tree.bind("<Control-c>", lambda _: self._copy_selected())
+        self.tree.bind("<Control-KeyPress>",   # the key C, whatever the keyboard language
+                       lambda e: self._copy_selected() if e.keycode == 67 or e.keysym.lower() == "c" else None)
         if self.lines:
             self.tree.selection_set("0")
             self.tree.focus("0")
@@ -1485,6 +1699,178 @@ class FailedDialog(tk.Toplevel):
                 "ytmusic": "https://music.youtube.com/search?q="}[site]
         for i in self._selected()[:10]:  # don't open dozens of tabs by accident
             webbrowser.open(base + quote_plus(self.searches[i]))
+
+
+class History(tk.Toplevel):
+    """Everything that was downloaded, newest first, with a button on each row that shows it in its folder."""
+
+    def __init__(self, app: "App") -> None:
+        super().__init__(app)
+        self.title(tr("History"))
+        self.configure(bg=BG)
+        self.geometry(f"{px(self, 1000)}x{px(self, 560)}+{app.winfo_rootx() + 40}+{app.winfo_rooty() + 20}")
+        self.minsize(px(self, 760), px(self, 360))
+        self.entries: dict[str, dict] = {}   # row -> record of history.py
+        self.shown: list[str] = []           # rows that match the search, from top to bottom
+        self.buttons: list[tk.Label] = []
+        self.placing = False
+
+        f = ttk.Frame(self, padding=20)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=tr("History"), style="Title.TLabel").pack(anchor="w")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(8, 10))
+        ttk.Label(row, text=tr("Search")).pack(side="left", padx=(0, 8))
+        self.search_var = tk.StringVar(self)
+        ttk.Entry(row, textvariable=self.search_var).pack(side="left", fill="x", expand=True)
+        self.search_var.trace_add("write", lambda *_: self._filter())
+
+        bottom = ttk.Frame(f)
+        bottom.pack(side="bottom", fill="x", pady=(12, 0))
+        ttk.Button(bottom, text=tr("Close"), command=self.destroy).pack(side="right")
+        self.clear_btn = ttk.Button(bottom, text=tr("Clear history"), command=self._clear)
+        self.clear_btn.pack(side="right", padx=8)
+        self.remove_btn = ttk.Button(bottom, text=tr("Remove from history"), command=self._remove)
+        self.remove_btn.pack(side="right")
+        self.msg = ttk.Label(bottom, style="Muted.TLabel")
+        self.msg.pack(side="left")
+
+        box = ttk.Frame(f)
+        box.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(box, columns=("name", "type", "size", "time", "folder", "open"), show="headings",
+                                 selectmode="extended")
+        for col, text, width, stretch in (("name", tr("Name"), 250, True), ("type", tr("Type"), 100, False),
+                                          ("size", tr("Size"), 80, False), ("time", tr("Downloaded on"), 130, False),
+                                          ("folder", tr("Folder"), 330, True), ("open", "", 44, False)):
+            self.tree.heading(col, text=text, anchor="w")
+            self.tree.column(col, width=px(self, width), minwidth=px(self, min(width, 90)), stretch=stretch, anchor="w")
+        scroll = ttk.Scrollbar(box, orient="vertical", command=self.tree.yview)
+
+        def scrolled(first: str, last: str) -> None:
+            scroll.set(first, last)
+            self._place_later()
+
+        self.tree.configure(yscrollcommand=scrolled)
+        scroll.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.bind("<Configure>", lambda _: self._place_later())
+        self.tree.bind("<B1-Motion>", lambda _: self._place_later(), add="+")   # a column is being resized
+        self.tree.bind("<ButtonRelease-1>", lambda _: self._place_later(), add="+")
+        self.tree.bind("<<TreeviewSelect>>", lambda _: self._update())
+        self.tree.bind("<Double-1>", lambda e: self._show(self.tree.identify_row(e.y)))
+        self.tree.bind("<Delete>", lambda _: self._remove())
+        self.bind("<Escape>", lambda _: self.destroy())
+        self.reload()
+        self.tree.focus_set()
+
+    # A table can't hold buttons: these lie on top of the rows that are visible now
+    def _place_later(self) -> None:
+        if not self.placing:
+            self.placing = True
+            self.after_idle(self._place_buttons)
+
+    def _place_buttons(self) -> None:
+        self.placing = False
+        used = 0
+        first = max(int(self.tree.yview()[0] * len(self.shown)) - 2, 0)   # roughly the first visible row
+        for iid in self.shown[first:first + 200]:
+            cell = self.tree.bbox(iid, "open")
+            if not cell:
+                if used:   # below the last visible row
+                    break
+                continue
+            if used == len(self.buttons):
+                self.buttons.append(self._new_button())
+            b = self.buttons[used]
+            used += 1
+            b.row = iid
+            x, y, width, height = cell
+            b.place(x=x + px(self, 5), y=y + px(self, 2), width=width - px(self, 10), height=height - px(self, 4))
+        for b in self.buttons[used:]:
+            b.place_forget()
+
+    def _new_button(self) -> tk.Label:
+        b = tk.Label(self.tree, text="\U0001F4C2", bg=CONTROL, fg=FG, font=("Segoe UI Emoji", 9), cursor="hand2")
+        b.bind("<Enter>", lambda _: (b.configure(bg=HOVER), self.msg.configure(text=tr("Show in folder"))))
+        b.bind("<Leave>", lambda _: (b.configure(bg=CONTROL), self._update()))
+        b.bind("<Button-1>", lambda _: self._show(b.row))
+        b.bind("<MouseWheel>", lambda e: self.tree.event_generate("<MouseWheel>", delta=e.delta))
+        return b
+
+    def reload(self) -> None:
+        note = ""
+        try:
+            entries = history.load()
+        except OSError as e:
+            entries, note = [], tr("Could not read the history: {0}", e.strerror or e)
+        self.tree.delete(*self.entries)
+        self.entries = {}
+        for e in reversed(entries):   # add() puts each one at the top
+            self._insert(e)
+        self._filter()
+        if note:
+            self.msg.configure(text=note)
+
+    def _insert(self, e: dict) -> None:
+        folder, name = os.path.split(e["path"])
+        ext = os.path.splitext(name)[1][1:].lower()
+        kind = tr(KINDS.get(e["kind"], "File"))
+        when = time.strftime("%d/%m/%Y %H:%M", time.localtime(e["time"]))
+        iid = self.tree.insert("", 0, values=(name, f"{kind} · {ext}" if ext else kind, dl._size(e["size"]), when,
+                                              folder, ""))
+        self.entries[iid] = e
+
+    def add(self, entry: dict) -> None:
+        """A file was downloaded while the window is open."""
+        self._insert(entry)
+        self._filter()
+
+    def _filter(self) -> None:
+        words = self.search_var.get().casefold().split()
+        rows = list(self.entries)[::-1]   # newest first
+        # (not the values of the table: Tk turns a name like 007 into a number)
+        self.shown = [r for r in rows if all(w in self.entries[r]["path"].casefold() for w in words)]
+        self.tree.detach(*rows)
+        self.tree.set_children("", *self.shown)
+        self._update()
+        self._place_later()
+
+    def _update(self) -> None:
+        selected = len(self.tree.selection())
+        self.remove_btn.configure(state="normal" if selected else "disabled")
+        self.clear_btn.configure(state="normal" if self.entries else "disabled")
+        if not self.entries:
+            text = tr("Nothing has been downloaded yet.")
+        elif selected > 1:
+            text = tr("{0} selected", selected)
+        elif selected:   # the column is often too narrow for the whole folder
+            text = self.entries[self.tree.selection()[0]]["path"]
+        else:
+            size = dl._size(sum(self.entries[r]["size"] for r in self.shown))
+            text = trn(len(self.shown), "{0} file · {1}", "{0} files · {1}", size)
+        self.msg.configure(text=text)
+
+    def _show(self, iid: str) -> None:
+        if iid not in self.entries:   # double click on a heading or on empty space
+            return
+        show_in_folder(self.entries[iid]["path"], self)
+
+    def _forget(self, entries: list[dict]) -> None:
+        try:
+            history.remove(entries)
+        except OSError as e:
+            messagebox.showerror(tr("Error"), tr("Could not save the history: {0}", e.strerror or e), parent=self)
+        self.reload()
+
+    def _remove(self) -> None:
+        rows = self.tree.selection()
+        if rows:
+            self._forget([self.entries[r] for r in rows])
+
+    def _clear(self) -> None:
+        if messagebox.askyesno(tr("Clear history"), tr("Remove every record from the history?\n"
+                                                       "The downloaded files are not deleted."), parent=self):
+            self._forget(list(self.entries.values()))
 
 
 class Organizer(tk.Toplevel):
@@ -1638,6 +2024,7 @@ class Organizer(tk.Toplevel):
 
     def _apply(self) -> None:
         done, errors = organizer.rename_all(self.changes)
+        history.renamed(done)
         if done:
             self.undo_pairs = done
             self.undo_btn.configure(state="normal")
@@ -1646,12 +2033,16 @@ class Organizer(tk.Toplevel):
     def _undo(self) -> None:
         pairs = [(new, old) for old, new in reversed(self.undo_pairs)]
         done, errors = organizer.rename_all(pairs)
+        history.renamed(done)
         undone = {new for new, _ in done}
         self.undo_pairs = [(old, new) for old, new in self.undo_pairs if new not in undone]
         self.undo_btn.configure(state="normal" if self.undo_pairs else "disabled")
         self._finish(tr("✓ {0} songs have their old name again", len(done)), errors)
 
     def _finish(self, note: str, errors: list[str]) -> None:
+        window = self.master.history_window
+        if window and window.winfo_exists():
+            window.reload()
         self._scan(note + (tr(", {0} failed", len(errors)) if errors else ""))
         if errors:
             more = tr("\n"
@@ -1660,9 +2051,9 @@ class Organizer(tk.Toplevel):
 
 
 class Settings(tk.Toplevel):
-    """The settings of the app: YouTube login, Spotify login and language, each in its own tab."""
+    """The settings of the app: YouTube login, Spotify login, language and update, each in its own tab."""
 
-    TABS = {"youtube": "YouTube", "spotify": "Spotify", "language": "Language"}
+    TABS = {"youtube": "YouTube", "spotify": "Spotify", "language": "Language", "update": "Update"}
 
     def __init__(self, app: "App", tab: str = "youtube") -> None:
         super().__init__(app)
@@ -1687,7 +2078,7 @@ class Settings(tk.Toplevel):
         pages.columnconfigure(0, weight=1)
         pages.rowconfigure(0, weight=1)
         self.pages = {"youtube": YouTubeLogin(pages, app), "spotify": ApiSettings(pages, app),
-                      "language": LanguagePage(pages, app)}
+                      "language": LanguagePage(pages, app), "update": UpdatePage(pages, app)}
         for page in self.pages.values():
             page.grid(row=0, column=0, sticky="nswe")
         self.update_idletasks()   # as large as the largest page, whichever tab is open
@@ -1713,6 +2104,7 @@ class Settings(tk.Toplevel):
     def running_changed(self) -> None:
         """A download has started or ended."""
         self.pages["language"].refresh()
+        self.pages["update"].refresh()
 
 
 class LanguagePage(ttk.Frame):
@@ -1731,7 +2123,8 @@ class LanguagePage(ttk.Frame):
         self.refresh()
 
     def refresh(self) -> None:
-        running = self.app.running   # the main window is built again, not possible during a download
+        # the main window is built again, not possible during a download
+        running = self.app.running or self.app.updating
         self.box.configure(state="disabled" if running else "readonly")
         self.note.configure(text=tr("The language can be changed when the download has ended.") if running else
                             tr("The change is made at once. Your settings, the queue and the list stay as they are."))
@@ -1743,6 +2136,100 @@ class LanguagePage(ttk.Frame):
             dl.save_config({**dl.load_config(), "language": code})
             app._change_language(code)   # closes this window too
             app._open_settings("language")
+
+
+class UpdatePage(ttk.Frame):
+    """Page to update yt-dlp, the program that does the downloads."""
+
+    def __init__(self, parent: tk.Misc, app: "App") -> None:
+        super().__init__(parent)
+        self.app = app
+        ttk.Label(self, style="Muted.TLabel", justify="left", wraplength=px(self, 560),
+                  text=tr("The downloads are done by yt-dlp. YouTube and other sites change often, and then downloads "
+                          "fail until yt-dlp is updated. If downloads that used to work start failing, update it here."),
+                  ).pack(anchor="w", pady=(0, 14))
+        self.version = ttk.Label(self)
+        self.version.pack(anchor="w")
+        row = ttk.Frame(self)
+        row.pack(anchor="w", pady=(14, 0))
+        self.update_btn = ttk.Button(row, text=tr("Update yt-dlp"), style="Accent.TButton", command=self._update)
+        self.update_btn.pack(side="left")
+        self.restart_btn = ttk.Button(row, text=tr("Restart the app"), command=self._restart)
+        self.msg = ttk.Label(self, justify="left", wraplength=px(self, 560), style="Muted.TLabel")
+        self.msg.pack(anchor="w", pady=(14, 0))
+        self.refresh()
+
+    def refresh(self) -> None:
+        on_disk, running = updater.installed(), dl.yt_dlp.version.__version__
+        self.version.configure(text=tr("Installed version: {0}", on_disk or running))
+        busy = self.app.running or self.app.updating
+        self.update_btn.configure(state="disabled" if busy else "normal")
+        if self.app.updating:
+            self._message(tr("Updating…"), "Muted.TLabel")
+        elif self.app.running:
+            self._message(tr("yt-dlp can be updated when the download has ended."), "Muted.TLabel")
+        elif on_disk and updater._numbers(on_disk) != updater._numbers(running):
+            self.updated()
+        else:
+            self._message("", "Muted.TLabel")
+
+    def updated(self) -> None:
+        self._message(tr("✓ Updated. Restart the app to use the new version."), "Good.TLabel")
+        self.restart_btn.pack(side="left", padx=(8, 0))
+
+    def _update(self) -> None:
+        app = self.app
+        if app.running or app.updating:
+            return
+        app.updating = True
+        self.refresh()
+        result: dict = {"step": ""}
+
+        def work() -> None:
+            try:
+                result["new"] = updater.update(lambda text: result.update(step=text))
+            except updater.UpdateError as e:
+                result["error"] = str(e)
+            except Exception as e:
+                result["error"] = tr("The update failed: {0}", e)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+
+        def check() -> None:   # through the app: the settings can be closed in the meantime
+            # the settings may also have been opened again since: show it on the page that is there now
+            window = app.settings
+            page = window.pages["update"] if window and window.winfo_exists() else None
+            if thread.is_alive():
+                if page:
+                    page._message(result["step"], "Muted.TLabel")
+                app.after(200, check)
+                return
+            app.updating = False
+            if page:
+                window.running_changed()
+            if "error" in result:
+                text, style = result["error"], "Warn.TLabel"
+            elif result["new"]:
+                text, style = tr("✓ Updated. Restart the app to use the new version."), "Good.TLabel"
+            else:
+                text, style = tr("✓ You already have the newest version."), "Good.TLabel"
+            if page and result.get("new"):
+                page.updated()
+            elif page:
+                page._message(text, style)
+            else:
+                app.status_var.set(f"yt-dlp: {text}")
+
+        check()
+
+    def _restart(self) -> None:
+        self.app.restart = True
+        self.winfo_toplevel().destroy()
+        self.app._close()
+
+    def _message(self, text: str, style: str) -> None:
+        self.msg.configure(text=text, style=style)
 
 
 class ApiSettings(ttk.Frame):
@@ -1790,7 +2277,8 @@ class ApiSettings(ttk.Frame):
         buttons = ttk.Frame(f)
         buttons.grid(row=6, column=0, columnspan=3, sticky="e", pady=(16, 0))
         ttk.Button(buttons, text=tr("Remove keys"), command=self._remove).pack(side="left", padx=(0, 8))
-        ttk.Button(buttons, text=tr("Test & Save"), style="Accent.TButton", command=self._save).pack(side="left")
+        self.save_btn = ttk.Button(buttons, text=tr("Test & Save"), style="Accent.TButton", command=self._save)
+        self.save_btn.pack(side="left")
 
         # Login section
         ttk.Separator(f).grid(row=8, column=0, columnspan=3, sticky="we", pady=16)
@@ -1818,8 +2306,23 @@ class ApiSettings(ttk.Frame):
             self._message(tr("Enter both the Client ID and the Client Secret."), "Warn.TLabel")
             return
         self._message(tr("Testing the keys with Spotify…"), "Muted.TLabel")
-        self.update_idletasks()
-        error = dl.test_credentials(cid, secret)
+        self.save_btn.configure(state="disabled")
+        result: dict = {}
+        thread = threading.Thread(target=lambda: result.update(error=dl.test_credentials(cid, secret)), daemon=True)
+        thread.start()
+
+        def check() -> None:
+            if not self.winfo_exists():   # closed before the answer: nothing is saved
+                return
+            if thread.is_alive():
+                self.after(200, check)
+                return
+            self.save_btn.configure(state="normal")
+            self._tested(cid, secret, result.get("error"))
+
+        check()
+
+    def _tested(self, cid: str, secret: str, error: str | None) -> None:
         if error:
             self._message(error, "Warn.TLabel")
             return
@@ -1850,21 +2353,28 @@ class ApiSettings(ttk.Frame):
         self.login_btn.configure(state="disabled")
         self.login_label.configure(text=tr("Waiting for you to approve in the browser…"), style="Muted.TLabel")
         result: dict = {}
+        app, earlier = self.app, self.app.login_thread
 
         def work() -> None:
             try:
+                if earlier and earlier.is_alive():   # never approved in the browser: it still waits for the answer
+                    dl.cancel_login()
+                    earlier.join(5)
                 result["name"] = dl.login(*creds)
             except Exception as e:
                 result["error"] = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
 
-        thread = threading.Thread(target=work, daemon=True)
+        thread = app.login_thread = threading.Thread(target=work, daemon=True)
         thread.start()
 
         def check() -> None:
-            if not self.winfo_exists():
+            if app.login_thread is not thread:   # started again in the meantime
                 return
             if thread.is_alive():
-                self.after(300, check)
+                app.after(300, check)
+                return
+            if not self.winfo_exists():   # the settings were closed while approving
+                app._refresh_api_label()
                 return
             self._refresh_login()
             if "error" in result:
@@ -2059,4 +2569,7 @@ if __name__ == "__main__":
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         pass
-    App().mainloop()
+    window = App()
+    window.mainloop()
+    if window.restart:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__)])

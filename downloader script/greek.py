@@ -3,6 +3,25 @@
 TEXTS = {
     # Main window
     "Language": "Γλώσσα",
+    "Update": "Ενημέρωση",
+    "Update yt-dlp": "Ενημέρωση yt-dlp",
+    "Restart the app": "Επανεκκίνηση εφαρμογής",
+    "The downloads are done by yt-dlp. YouTube and other sites change often, and then downloads fail until yt-dlp is "
+    "updated. If downloads that used to work start failing, update it here.":
+        "Τις λήψεις τις κάνει το yt-dlp. Το YouTube και άλλα sites αλλάζουν συχνά, και τότε οι λήψεις αποτυγχάνουν "
+        "μέχρι να ενημερωθεί. Αν λήψεις που δούλευαν αρχίσουν να αποτυγχάνουν, ενημέρωσέ το από εδώ.",
+    "Installed version: {0}": "Εγκατεστημένη έκδοση: {0}",
+    "Updating…": "Γίνεται ενημέρωση…",
+    "Checking for a new version…": "Έλεγχος για νέα έκδοση…",
+    "Installing version {0}…": "Εγκατάσταση της έκδοσης {0}…",
+    "yt-dlp can be updated when the download has ended.": "Το yt-dlp μπορεί να ενημερωθεί όταν τελειώσει η λήψη.",
+    "yt-dlp is being updated. Wait until it has finished.": "Το yt-dlp ενημερώνεται. Περίμενε να τελειώσει.",
+    "✓ Updated. Restart the app to use the new version.":
+        "✓ Ενημερώθηκε. Κάνε επανεκκίνηση της εφαρμογής για να χρησιμοποιηθεί η νέα έκδοση.",
+    "✓ You already have the newest version.": "✓ Έχεις ήδη τη νεότερη έκδοση.",
+    "Could not check for a new version. Check your internet connection.":
+        "Δεν έγινε έλεγχος για νέα έκδοση. Έλεγξε τη σύνδεσή σου στο internet.",
+    "The update failed: {0}": "Η ενημέρωση απέτυχε: {0}",
     "Source": "Πηγή",
     "Spotify": "Spotify",
     "YouTube": "YouTube",
@@ -11,6 +30,7 @@ TEXTS = {
     "Type": "Τύπος",
     "Audio": "Ήχος",
     "Video": "Βίντεο",
+    "File": "Αρχείο",
     "Link": "Link",
     "Paste": "Επικόλληση",
     "Add to queue": "Προσθήκη στην ουρά",
@@ -47,9 +67,11 @@ TEXTS = {
     "Downloads a YouTube video, playlist or channel as audio or video.":
         "Κατεβάζει ένα βίντεο, μια playlist ή ένα κανάλι του YouTube ως ήχο ή βίντεο.",
     "Downloads audio or video from a link on almost any site (SoundCloud, Vimeo, TikTok, X, Instagram, Facebook, "
-    "direct file links…). Other pages are searched for audio and video files.":
+    "direct file links…). Other pages are searched for audio and video files. For programs and other files choose the "
+    "type File.":
         "Κατεβάζει ήχο ή βίντεο από link σχεδόν κάθε site (SoundCloud, Vimeo, TikTok, X, Instagram, Facebook, "
-        "απευθείας αρχεία…). Στις υπόλοιπες σελίδες ψάχνει για αρχεία ήχου και βίντεο.",
+        "απευθείας αρχεία…). Στις υπόλοιπες σελίδες ψάχνει για αρχεία ήχου και βίντεο. Για προγράμματα "
+        "και άλλα αρχεία διάλεξε τον τύπο Αρχείο.",
     "Paste a Spotify playlist, album or track link to start.":
         "Επικόλλησε ένα link του Spotify (playlist, άλμπουμ ή τραγούδι) για να ξεκινήσεις.",
     "Paste a YouTube video, playlist or channel link to start.":
@@ -62,6 +84,8 @@ TEXTS = {
     "song": "τραγούδι",
     "videos": "βίντεο",
     "video": "βίντεο",
+    "files": "αρχεία",
+    "file": "αρχείο",
     "items": "αρχεία",
     "item": "αρχείο",
     "audio": "ήχος",
@@ -123,7 +147,7 @@ TEXTS = {
 
     # Queue
     "Queue ({0})": "Ουρά ({0})",
-    "Choose songs…": "Επιλογή τραγουδιών…",
+    "Choose what…": "Επιλογή αρχείων…",
     "Remove": "Αφαίρεση",
     "Clear queue": "Άδειασμα ουράς",
     " (new folder)": " (νέος φάκελος)",
@@ -138,8 +162,12 @@ TEXTS = {
     "Select a link in the queue first.": "Επίλεξε πρώτα ένα link της ουράς.",
     "Nothing to choose": "Δεν υπάρχει επιλογή",
     "There is only one file at this link.": "Αυτό το link έχει μόνο ένα αρχείο.",
-    "Waiting for you to choose the songs of the next link…":
-        "Αναμονή μέχρι να επιλέξεις τα τραγούδια του επόμενου link…",
+    "Waiting for you to choose what to download from the next link…":
+        "Αναμονή μέχρι να επιλέξεις τι θα κατέβει από το επόμενο link…",
+    "Choose files first: this page has {0} files. Select the link in the queue and press “Choose what…”.":
+        "Διάλεξε πρώτα αρχεία: αυτή η σελίδα έχει {0}. Πάτα το link στην ουρά και μετά «Επιλογή αρχείων…».",
+    "\n\nThe type “File” is only for “Other link”. Spotify and YouTube links are downloaded as audio.":
+        "\n\nΟ τύπος «Αρχείο» υπάρχει μόνο στο «Άλλο link». Τα links του Spotify και του YouTube κατεβαίνουν ως ήχος.",
     "Link {0} of {1} · ": "Link {0} από {1} · ",
 
     # Downloading
@@ -167,7 +195,6 @@ TEXTS = {
     "Done · {0}": "Έτοιμο · {0}",
     "Already exists": "Υπάρχει ήδη",
     "Not downloaded": "Δεν κατέβηκε",
-    "Stopping after the current download…": "Θα σταματήσει μετά την τρέχουσα λήψη…",
     "Cancelled.": "Ακυρώθηκε.",
     "Finished": "Τέλος",
     "Stopped": "Διακόπηκε",
@@ -192,9 +219,20 @@ TEXTS = {
     "Could not read this link:\n{0}": "Αυτό το link δεν διαβάστηκε:\n{0}",
     "Nothing to download was found at this link.": "Δεν βρέθηκε κάτι για λήψη σε αυτό το link.",
     "{0}\n\nThe page was also searched for audio and video files, but none were found. They may only appear after "
-    "pressing Play or logging in, or be protected.":
+    "pressing Play or logging in, or be protected.\n\nFor a program or another kind of file, choose the type “File”.":
         "{0}\n\nΈγινε αναζήτηση και μέσα στη σελίδα, αλλά δεν βρέθηκαν αρχεία ήχου ή βίντεο. Ίσως εμφανίζονται μόνο "
-        "αφού πατήσεις Play ή συνδεθείς, ή είναι προστατευμένα.",
+        "αφού πατήσεις Play ή συνδεθείς, ή είναι προστατευμένα.\n\nΓια πρόγραμμα ή άλλο είδος αρχείου διάλεξε τον τύπο «Αρχείο».",
+    "No files were found at this link. They may only appear after pressing a button or logging in. Open the page in "
+    "your browser, right-click the download button, copy its link and paste it here.":
+        "Δεν βρέθηκαν αρχεία σε αυτό το link. Ίσως εμφανίζονται μόνο αφού πατήσεις κάποιο κουμπί ή συνδεθείς. Άνοιξε "
+        "τη σελίδα στον browser, κάνε δεξί κλικ στο κουμπί λήψης, αντίγραψε το link του και βάλ' το εδώ.",
+    "Searching the page for files…": "Αναζήτηση αρχείων στη σελίδα…",
+    "Source code · {0}": "Πηγαίος κώδικας · {0}",
+    "The site answered: {0}": "Το site απάντησε: {0}",
+    "The site took too long to answer.": "Το site άργησε πολύ να απαντήσει.",
+    "The connection to the site failed or was interrupted.": "Η σύνδεση με το site απέτυχε ή διακόπηκε.",
+    "The site sent a web page instead of the file. The link may have expired or need a login.":
+        "Το site έστειλε ιστοσελίδα αντί για το αρχείο. Ίσως το link έληξε ή χρειάζεται σύνδεση.",
     "This is a live stream. It can be downloaded once it has ended.":
         "Αυτή είναι ζωντανή μετάδοση. Θα μπορεί να κατέβει όταν τελειώσει.",
     "Not found (no exact match on YouTube Music or YouTube)":
@@ -407,4 +445,37 @@ TEXTS = {
         "αποτυγχάνει ακόμα κι αν έχεις συνδεθεί. Βάλε καλύτερα αρχείο cookies.txt (ή Firefox).",
     "No YouTube login was found in this file. Export it while you are logged in at youtube.com.":
         "Δεν βρέθηκε σύνδεση YouTube σε αυτό το αρχείο. Κάνε την εξαγωγή ενώ έχεις συνδεθεί στο youtube.com.",
+
+    # History
+    "History": "Ιστορικό",
+    "Name": "Όνομα",
+    "Size": "Μέγεθος",
+    "Downloaded on": "Κατέβηκε στις",
+    "Show in folder": "Εμφάνιση στον φάκελο",
+    "Clear history": "Άδειασμα ιστορικού",
+    "Remove from history": "Αφαίρεση από το ιστορικό",
+    "Nothing has been downloaded yet.": "Δεν έχει κατέβει τίποτα ακόμα.",
+    "{0} selected": "{0} επιλεγμένα",
+    "{0} file · {1}": "{0} αρχείο · {1}",
+    "{0} files · {1}": "{0} αρχεία · {1}",
+    "The file is no longer there; it was moved, renamed or deleted. Its folder will open.":
+        "Το αρχείο δεν είναι πια εκεί· μετακινήθηκε, μετονομάστηκε ή διαγράφηκε. Θα ανοίξει ο φάκελός του.",
+    "This folder no longer exists:\n{0}": "Αυτός ο φάκελος δεν υπάρχει πια:\n{0}",
+    "Could not read the history: {0}": "Το ιστορικό δεν διαβάστηκε: {0}",
+    "Could not save the history: {0}": "Το ιστορικό δεν αποθηκεύτηκε: {0}",
+    "Remove every record from the history?\nThe downloaded files are not deleted.":
+        "Να αφαιρεθούν όλες οι εγγραφές από το ιστορικό;\nΤα αρχεία που κατέβασες δεν διαγράφονται.",
+
+    # Closing, folders, text fields
+    "A download is in progress. Stop it and close?": "Γίνεται λήψη αυτή τη στιγμή. Να σταματήσει και να κλείσει η εφαρμογή;",
+    "There is {0} link in the queue that was not downloaded. Close anyway?":
+        "Υπάρχει {0} link στην ουρά που δεν έχει κατέβει. Να κλείσει η εφαρμογή;",
+    "There are {0} links in the queue that were not downloaded. Close anyway?":
+        "Υπάρχουν {0} links στην ουρά που δεν έχουν κατέβει. Να κλείσει η εφαρμογή;",
+    "Stopping…": "Διακόπτεται…",
+    "This folder will be created with the first download.": "Ο φάκελος θα δημιουργηθεί με την πρώτη λήψη.",
+    "Choose the folder where the files will be saved.": "Διάλεξε τον φάκελο όπου θα αποθηκεύονται τα αρχεία.",
+    "The site didn't give a file that can be saved as {0}.": "Το site δεν έδωσε αρχείο που να αποθηκεύεται ως {0}.",
+    "Cut": "Αποκοπή",
+    "Select all": "Επιλογή όλων",
 }
